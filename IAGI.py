@@ -151,12 +151,21 @@ from urllib.parse import quote
 import requests
 
 
+def _norm_repo(r: str) -> str:
+    """Acepta 'usuario/repo' aunque lo hayas pegado como URL o con .git al final."""
+    r = r.strip().strip('"').strip("'")
+    for pref in ("https://github.com/", "http://github.com/", "github.com/"):
+        if r.startswith(pref):
+            r = r[len(pref):]
+    return r.removesuffix(".git").strip("/")
+
+
 def _gh_cfg():
     if not ONLINE:
         return None
     try:
         tk = str(st.secrets.get("GITHUB_TOKEN", "")).strip()
-        repo = str(st.secrets.get("GITHUB_REPO", "")).strip()
+        repo = _norm_repo(str(st.secrets.get("GITHUB_REPO", "")))
         if not tk or not repo:
             return None
         return {"token": tk, "repo": repo, "branch": str(st.secrets.get("GITHUB_BRANCH", "datos")).strip() or "datos"}
@@ -208,8 +217,15 @@ class _Nube:
             return
         if r.status_code != 404:
             r.raise_for_status()
-        base = self._req("GET", self.api).json()["default_branch"]  # la rama de datos no existe: se crea desde la principal
-        s = self._req("GET", f"{self.api}/git/ref/heads/{base}").json()["object"]["sha"]
+        r0 = self._req("GET", self.api)  # la rama de datos no existe: se crea desde la principal
+        if r0.status_code != 200:
+            raise Exception(f"No encuentro el repo «{self.api.split('/repos/')[1]}» (HTTP {r0.status_code}). "
+                            "Revisa GITHUB_REPO (formato usuario/repo) y que el token tenga acceso a ese repo.")
+        base = r0.json()["default_branch"]
+        r1 = self._req("GET", f"{self.api}/git/ref/heads/{base}")
+        if r1.status_code != 200:
+            raise Exception(f"El repo no tiene la rama «{base}» o está vacío (HTTP {r1.status_code}).")
+        s = r1.json()["object"]["sha"]
         self._req("POST", f"{self.api}/git/refs", json={"ref": f"refs/heads/{self.br}", "sha": s}).raise_for_status()
 
     def arbol(self):
