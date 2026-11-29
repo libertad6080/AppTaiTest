@@ -2,17 +2,21 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 import difflib
+import hashlib
+import hmac
 import html
 import io
 import json
 import os
 import random
 import re
+import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 import unicodedata
-import urllib.request
+import zipfile
 
 import pandas as pd
 import streamlit as st
@@ -66,51 +70,436 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-DB_APUNTES = "apuntes.db"
-DB_TESTS = "tests.db"
-DB_CURSO_IA = "CursoIA.db"
-DB_TEMARIO = "Temario.db"  # BD intermedia: estado del temario independiente del .txt
+# ==========================================
+# USUARIOS (solo cuando la app está en internet)
+#   Mike  -> usa los datos tal cual están (carpeta de la app).
+#   Angel -> la primera vez recibe una COPIA de los datos de Mike en usuarios/angel/ y a partir de ahí
+#            trabaja solo con la suya: lo que cambie uno no afecta al otro.
+# En local (tu PC) no hay login: entras directamente como Mike.
+# ==========================================
+NOMBRES_DATOS = ("apuntes.db", "tests.db", "CursoIA.db", "Temario.db", "glosario.txt", "temario_tai.txt")
+DIR_ANGEL = Path("usuarios") / "angel"
+_SAL = b"apuntes-tai-v1"
+# Claves guardadas como hash (no en claro). Para cambiarlas sin tocar el código, pon en Secrets:
+#   [usuarios]
+#   Mike = "nueva_clave"
+#   Angel = "otra_clave"
+_HASHES = {
+    "Mike": "59b4afe9c2433a454000341430bc09e75bd593fa4d1602592851683959038caa",
+    "Angel": "af8efaee17481e26ae68478b8274e53a1f6007b48257e500b5d531d6fc147217",
+}
 
-# IA LOCAL: Ollama con Qwen en CPU (pensado para un i5-8500 con gráfica integrada UHD 630).
-# Ollama no usa la gráfica integrada Intel: todo el cálculo lo hace la CPU (6 núcleos), así que se usa un modelo
-# de 3B (2-3 veces más rápido que uno de 7B) y se limitan los tokens de cada respuesta.
-# Variables de entorno recomendadas ANTES de arrancar Ollama: OLLAMA_NUM_PARALLEL=1, OLLAMA_MAX_LOADED_MODELS=1,
-# OLLAMA_KEEP_ALIVE=-1, OLLAMA_FLASH_ATTENTION=1.
-MODELO_IA = "qwen2.5:3b"
-OLLAMA_URL = "http://localhost:11434"
-TIMEOUT_IA = 900  # segundos: en CPU una respuesta larga puede tardar minutos; no se corta antes
+# Online = Streamlit Community Cloud (monta el repo en /mount/src) o la variable APUNTES_ONLINE=1.
+ONLINE = Path("/mount/src").exists() or os.environ.get("APUNTES_ONLINE") == "1"
 
-# EXPLICACIONES CON GEMINI (opcional): un modelo local de 3B se equivoca al explicar (confunde conceptos, se contradice).
-# Si hay clave GOOGLE_API_KEY (en .streamlit/secrets.toml o en una variable de entorno) y conexión, la corrección,
-# Resolver, Pista y las dudas de seguimiento las hace Gemini con su formato de siempre. Sin clave, sin internet o con
-# la cuota agotada se sigue automáticamente con Ollama. La generación de preguntas se queda siempre en local.
-EXPLICACIONES_CON_GEMINI = True   # pon False para usar solo Ollama
-GEMINI_MODELO = "gemini-3.5-flash-lite"
+
+def _clave_correcta(usuario: str, clave: str) -> bool:
+    try:
+        secretas = dict(st.secrets.get("usuarios", {}))
+    except Exception:
+        secretas = {}
+    if usuario in secretas:
+        return hmac.compare_digest(str(secretas[usuario]).encode(), clave.encode())
+    if usuario not in _HASHES:
+        return False
+    calculado = hashlib.pbkdf2_hmac("sha256", clave.encode(), _SAL, 200_000).hex()
+    return hmac.compare_digest(calculado, _HASHES[usuario])
+
+
+def _copiar_sqlite(origen, destino):
+    """Copia segura de una BD SQLite (aunque alguien esté escribiendo en ella)."""
+    src = sqlite3.connect(str(origen))
+    dst = sqlite3.connect(str(destino))
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+
+
+@st.cache_resource(show_spinner=False)
+def preparar_datos_angel():
+    """Solo la primera vez: copia los datos de Mike a usuarios/angel/. Después son independientes."""
+    marca = DIR_ANGEL / ".creado"
+    if marca.exists():
+        return True
+    DIR_ANGEL.mkdir(parents=True, exist_ok=True)
+    for nombre in NOMBRES_DATOS:
+        origen = Path(nombre)
+        if not origen.exists():
+            continue
+        if nombre.endswith(".db"):
+            _copiar_sqlite(origen, DIR_ANGEL / nombre)
+        else:
+            shutil.copy2(origen, DIR_ANGEL / nombre)
+    marca.write_text("ok")
+    return True
+
+
+# ==========================================
+# ☁️ COPIA AUTOMÁTICA EN GITHUB (solo online)
+#   En Streamlit Cloud los archivos se borran al reiniciar. Aquí los datos (las 4 BD y los 2 .txt de Mike y de Angel)
+#   se suben solos a una RAMA APARTE de tu repo (datos) y se recuperan al arrancar: ya no hace falta exportar/importar.
+#   Secrets necesarios (Settings -> Secrets de la app):
+#       GITHUB_TOKEN = "github_pat_..."        (token con permiso Contents: Read and write SOLO sobre ese repo)
+#       GITHUB_REPO  = "usuario/repositorio"   (el repo donde está esta app)
+#       GITHUB_BRANCH = "datos"                (opcional)
+# ==========================================
+import base64
+from urllib.parse import quote
+
+import requests
+
+
+def _norm_repo(r: str) -> str:
+    """Acepta 'usuario/repo' aunque lo hayas pegado como URL o con .git al final."""
+    r = r.strip().strip('"').strip("'")
+    for pref in ("https://github.com/", "http://github.com/", "github.com/"):
+        if r.startswith(pref):
+            r = r[len(pref):]
+    return r.removesuffix(".git").strip("/")
+
+
+def _gh_cfg():
+    if not ONLINE:
+        return None
+    try:
+        tk = str(st.secrets.get("GITHUB_TOKEN", "")).strip()
+        repo = _norm_repo(str(st.secrets.get("GITHUB_REPO", "")))
+        if not tk or not repo:
+            return None
+        return {"token": tk, "repo": repo, "branch": str(st.secrets.get("GITHUB_BRANCH", "datos")).strip() or "datos"}
+    except Exception:
+        return None
+
+
+def _ficheros_nube() -> dict:
+    """ruta en GitHub -> archivo local, para Mike (carpeta de la app) y Angel (usuarios/angel/)."""
+    out = {}
+    for quien, carpeta in (("mike", Path(".")), ("angel", DIR_ANGEL)):
+        nombres = list(NOMBRES_DATOS) + ([".creado"] if quien == "angel" else [])
+        for n in nombres:
+            out[f"datos/{quien}/{n}"] = carpeta / n
+    return out
+
+
+def _gsha(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()  # el mismo hash que usa git
+
+
+def _firma(p: Path):
+    s = p.stat()
+    return (s.st_mtime_ns, s.st_size)
+
+
+class _Nube:
+    ESPERA_QUIETO = 15   # segundos sin cambios antes de subir (para no subir a mitad de una escritura)
+    ESPERA_MAX = 90      # aunque siga cambiando, se sube como mucho cada 90 s
+
+    def __init__(self, cfg):
+        self.br = cfg["branch"]
+        self.api = f"https://api.github.com/repos/{cfg['repo']}"
+        self.h = {"Authorization": f"Bearer {cfg['token']}", "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28"}
+        self.sha, self.firma, self.ult, self.sucio = {}, {}, {}, {}
+        self.ok = False
+        self.error = ""
+        self.ultimo = 0.0
+        self.lock = threading.Lock()
+
+    def _req(self, met, url, **kw):
+        h = {**self.h, **kw.pop("headers", {})}
+        return requests.request(met, url, headers=h, timeout=90, **kw)
+
+    def rama(self):
+        r = self._req("GET", f"{self.api}/git/ref/heads/{self.br}")
+        if r.status_code == 200:
+            return
+        if r.status_code != 404:
+            r.raise_for_status()
+        r0 = self._req("GET", self.api)  # la rama de datos no existe: se crea desde la principal
+        if r0.status_code != 200:
+            raise Exception(f"No encuentro el repo «{self.api.split('/repos/')[1]}» (HTTP {r0.status_code}). "
+                            "Revisa GITHUB_REPO (formato usuario/repo) y que el token tenga acceso a ese repo.")
+        base = r0.json()["default_branch"]
+        r1 = self._req("GET", f"{self.api}/git/ref/heads/{base}")
+        if r1.status_code != 200:
+            raise Exception(f"El repo no tiene la rama «{base}» o está vacío (HTTP {r1.status_code}).")
+        s = r1.json()["object"]["sha"]
+        self._req("POST", f"{self.api}/git/refs", json={"ref": f"refs/heads/{self.br}", "sha": s}).raise_for_status()
+
+    def arbol(self):
+        r = self._req("GET", f"{self.api}/git/trees/{self.br}", params={"recursive": "1"})
+        r.raise_for_status()
+        return {t["path"]: t["sha"] for t in r.json().get("tree", [])
+                if t.get("type") == "blob" and t["path"].startswith("datos/")}
+
+    @staticmethod
+    def _bytes(p: Path) -> bytes:
+        if p.name.endswith(".db"):  # copia coherente de la BD aunque alguien esté escribiendo
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td) / "copia.db"
+                _copiar_sqlite(p, tmp)
+                return tmp.read_bytes()
+        return p.read_bytes()
+
+    def restaurar(self):
+        """Al arrancar: lo que hay en GitHub es lo más reciente; se baja lo que falte o sea distinto."""
+        remoto = self.arbol()
+        self.sha = dict(remoto)
+        for ruta, sh in remoto.items():
+            p = _ficheros_nube().get(ruta)
+            if p is None:
+                continue
+            if not (p.exists() and _gsha(p.read_bytes()) == sh):
+                r = self._req("GET", f"{self.api}/contents/{quote(ruta)}", params={"ref": self.br},
+                              headers={"Accept": "application/vnd.github.raw+json"})
+                r.raise_for_status()
+                if p.name.endswith(".db") and not r.content.startswith(b"SQLite format 3"):
+                    continue  # por seguridad: nunca se pisa una BD con algo que no lo es
+                p.parent.mkdir(parents=True, exist_ok=True)
+                for extra in (p.with_name(p.name + "-wal"), p.with_name(p.name + "-shm"), p.with_name(p.name + "-journal")):
+                    extra.unlink(missing_ok=True)
+                tmp = p.with_name(p.name + ".tmp")
+                tmp.write_bytes(r.content)
+                os.replace(tmp, p)
+            self.firma[ruta] = _firma(p)  # ya está igual que en GitHub: no hay nada que subir
+
+    def conectar(self):
+        with self.lock:
+            try:
+                self.rama()
+                self.restaurar()
+                self.ok = True
+                self.error = ""
+            except Exception as e:
+                self.ok = False
+                self.error = str(e)[:200]
+
+    def _put(self, ruta, data):
+        body = {"message": f"datos: {ruta}", "content": base64.b64encode(data).decode(), "branch": self.br}
+        if ruta in self.sha:
+            body["sha"] = self.sha[ruta]
+        r = self._req("PUT", f"{self.api}/contents/{quote(ruta)}", json=body)
+        if r.status_code in (409, 422):  # el hash que teníamos ya no vale: se refresca y se reintenta una vez
+            self.sha = self.arbol()
+            body.pop("sha", None)
+            if ruta in self.sha:
+                body["sha"] = self.sha[ruta]
+            r = self._req("PUT", f"{self.api}/contents/{quote(ruta)}", json=body)
+        r.raise_for_status()
+        self.sha[ruta] = r.json()["content"]["sha"]
+
+    def subir(self, forzar=False):
+        """Sube lo que ha cambiado. Devuelve cuántos archivos subió."""
+        if not self.ok:
+            return 0
+        n = 0
+        with self.lock:
+            ahora = time.time()
+            for ruta, p in _ficheros_nube().items():
+                try:
+                    if not p.exists():
+                        continue
+                    f = _firma(p)
+                    if self.firma.get(ruta) == f and not forzar:
+                        continue
+                    d = self.sucio.setdefault(ruta, [ahora, ahora])
+                    if self.ult.get(ruta) != f:
+                        d[1] = ahora
+                        self.ult[ruta] = f
+                    if not forzar and ahora - d[1] < self.ESPERA_QUIETO and ahora - d[0] < self.ESPERA_MAX:
+                        continue  # todavía se está escribiendo: en la próxima vuelta
+                    data = self._bytes(p)
+                    if self.sha.get(ruta) != _gsha(data):
+                        self._put(ruta, data)
+                        n += 1
+                        time.sleep(0.3)
+                    self.firma[ruta] = f
+                    self.sucio.pop(ruta, None)
+                except FileNotFoundError:
+                    continue
+            if n:
+                self.ultimo = time.time()
+        return n
+
+    def guardar_ya(self):
+        if not self.ok:
+            self.conectar()
+        return self.subir(forzar=True)
+
+    def bucle(self):
+        while True:
+            time.sleep(15)
+            try:
+                if not self.ok:
+                    self.conectar()
+                if self.ok:
+                    self.subir()
+                    self.error = ""
+            except Exception as e:
+                self.error = str(e)[:200]
+
+
+@st.cache_resource(show_spinner="Recuperando tus datos de GitHub…")
+def nube_obj():
+    """Una vez por arranque de la app: recupera los datos de GitHub y deja un hilo subiendo los cambios."""
+    cfg = _gh_cfg()
+    if not cfg:
+        return None
+    nb = _Nube(cfg)
+    nb.conectar()
+    threading.Thread(target=nb.bucle, daemon=True).start()
+    return nb
+
+
+nube_obj()  # antes del login y de abrir ninguna BD: así lo recuperado ya está en su sitio
+
+
+USUARIO = "Mike"
+if ONLINE:
+    USUARIO = st.session_state.get("usuario")
+    if not USUARIO:
+        _, _centro, _ = st.columns([1, 1.2, 1])
+        with _centro:
+            st.title("📚 Gestor de Apuntes TAI")
+            with st.form("login"):
+                _u = st.selectbox("Usuario", list(_HASHES))
+                _c = st.text_input("Clave", type="password")
+                if st.form_submit_button("Entrar", type="primary"):
+                    if _clave_correcta(_u, _c):
+                        st.session_state["usuario"] = _u
+                        st.rerun()
+                    else:
+                        time.sleep(1)
+                        st.error("Clave incorrecta")
+        st.stop()
+    if USUARIO == "Angel":
+        preparar_datos_angel()
+
+
+def _ruta(nombre: str) -> str:
+    """Mike: archivos de siempre. Angel: su copia en usuarios/angel/."""
+    return nombre if USUARIO == "Mike" else str(DIR_ANGEL / nombre)
+
+
+DB_APUNTES = _ruta("apuntes.db")
+DB_TESTS = _ruta("tests.db")
+DB_CURSO_IA = _ruta("CursoIA.db")
+DB_TEMARIO = _ruta("Temario.db")  # BD intermedia: estado del temario independiente del .txt
+RUTA_GLOSARIO = _ruta("glosario.txt")
+RUTA_TEMARIO_TXT = _ruta("temario_tai.txt")
+RUTA_DEBUG_LOG = _ruta("debug_examen.log")
+
+
+def _restaurar_copia(datos: bytes) -> list:
+    """Restaura archivos desde un .zip de copia. Solo acepta los nombres conocidos (nada de rutas raras)."""
+    restaurados = []
+    with zipfile.ZipFile(io.BytesIO(datos)) as z:
+        for n in z.namelist():
+            if n not in NOMBRES_DATOS:
+                continue
+            contenido = z.read(n)
+            if n.endswith(".db") and not contenido.startswith(b"SQLite format 3"):
+                continue
+            destino = Path(_ruta(n))
+            destino.parent.mkdir(parents=True, exist_ok=True)
+            tmp = destino.with_name(destino.name + ".tmp")
+            tmp.write_bytes(contenido)
+            os.replace(tmp, destino)
+            restaurados.append(n)
+    return restaurados
+
+
+def barra_usuario():
+    """Barra superior (solo online): quién eres, copia de seguridad y salir."""
+    msg = st.session_state.pop("bk_msg", None)
+    if msg:
+        st.success(msg)
+    c1, c2, c3 = st.columns([6, 3, 1])
+    c1.caption(f"👤 Sesión de **{USUARIO}**")
+    with c2.popover("💾 Copia de seguridad"):
+        nb = nube_obj()
+        if nb:
+            if nb.error:
+                st.error("GitHub: " + nb.error)
+            elif not nb.ok:
+                st.warning("Conectando con GitHub…")
+            else:
+                st.success("☁️ Se guarda sola en GitHub" + (
+                    f" · última subida a las {time.strftime('%H:%M:%S', time.localtime(nb.ultimo))}" if nb.ultimo else ""))
+            if st.button("☁️ Guardar ahora", key="nube_ya"):
+                with st.spinner("Subiendo a GitHub…"):
+                    try:
+                        st.toast(f"Hecho: {nb.guardar_ya()} archivos subidos")
+                    except Exception as e:
+                        st.error(str(e)[:200])
+            st.caption("Los cambios se suben solos unos segundos después de hacerlos. La copia en .zip de abajo es un extra por si acaso.")
+        else:
+            st.caption("GitHub aún no está conectado (faltan GITHUB_TOKEN y GITHUB_REPO en Secrets). "
+                       "Mientras tanto, en la web los archivos se pierden si la app se reinicia: descarga una copia de vez en cuando.")
+        if st.button("Preparar copia", key="bk_prep"):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z, tempfile.TemporaryDirectory() as td:
+                for n in NOMBRES_DATOS:
+                    ruta = Path(_ruta(n))
+                    if not ruta.exists():
+                        continue
+                    if n.endswith(".db"):
+                        tmp = Path(td) / n
+                        _copiar_sqlite(ruta, tmp)
+                        z.write(tmp, arcname=n)
+                    else:
+                        z.write(ruta, arcname=n)
+            st.session_state["bk_zip"] = buf.getvalue()
+        if st.session_state.get("bk_zip"):
+            st.download_button("⬇️ Descargar copia (.zip)", st.session_state["bk_zip"],
+                               file_name=f"copia_{USUARIO.lower()}.zip", mime="application/zip", key="bk_dl")
+        st.divider()
+        subida = st.file_uploader("Restaurar desde una copia (.zip)", type=["zip"], key="bk_up")
+        if subida is not None and st.button("Restaurar", key="bk_rest"):
+            try:
+                hechos = _restaurar_copia(subida.getvalue())
+            except zipfile.BadZipFile:
+                hechos = []
+            if hechos:
+                st.cache_data.clear()
+                inicializar_dbs.clear()
+                limpiar_pies_bd.clear()
+                st.session_state.pop("glosario_externo", None)
+                st.session_state["bk_msg"] = "Copia restaurada: " + ", ".join(hechos)
+                st.rerun()
+            else:
+                st.error("El .zip no contiene archivos válidos de la app.")
+    if c3.button("Salir", key="bk_salir"):
+        st.session_state.clear()
+        st.rerun()
+
+# IA: Gemini a través de su endpoint compatible con OpenAI.
+# La clave se lee de .streamlit/secrets.toml  ->  GOOGLE_API_KEY = "..."
+MODELO_IA = "gemini-3.5-flash-lite"  # la capa gratuita da más cuota a los modelos lite (mira tus límites en Google AI Studio)
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
-GEMINI_REASONING = "minimal"      # poco razonamiento = respuestas rápidas y baratas (None = el del modelo)
-GEMINI_REINTENTOS_429 = 3         # reintentos si Google responde "demasiadas peticiones"
-GEMINI_RPM = 9                    # peticiones por minuto que se permite la app
-GEMINI_TIMEOUT = 40               # segundos antes de dar Gemini por caído y pasar a Ollama
+GEMINI_REASONING = "minimal"  # poco razonamiento = respuestas rápidas y baratas. Pon None para el valor por defecto del modelo.
+GEMINI_REINTENTOS_429 = 3     # reintentos si Google responde "demasiadas peticiones" (límite de la capa gratuita)
+GEMINI_RPM = 9                # peticiones por minuto que se permite la app (pon un poco menos que tu límite real)
 MAX_RESULTADOS_APUNTES = 20
 
 # Límites de tokens ajustados
 TOKENS_PREGUNTA = 300
-TOKENS_EVALUACION = 200
-TOKENS_PISTA = 300       # 3 pistas técnicas de 2 líneas
-TOKENS_RESOLVER = 300
-TOKENS_SEGUIMIENTO = 450  # en CPU cada token cuesta: suficiente para ejemplos breves sin esperar minutos
+TOKENS_EVALUACION = 130
+TOKENS_PISTA = 450
+TOKENS_RESOLVER = 420
+TOKENS_SEGUIMIENTO = 700  # las dudas de seguimiento (ejemplos, etc.) necesitan más espacio que la explicación inicial
 
 PREF_JOBS_TUTOR = ("job_exam_", "job_corr_")
 
 NUM_PREGUNTAS_EXAMEN = 10
 NOTA_APROBADO = 9
-PENALIZACION_OMITIDA = 0  # puntos que resta cada pregunta omitida con ⏩ (0 = como IAG.py; 1 = como el IA-Qwen anterior)
-MOSTRAR_PISTA = False  # botón 💡 Pista en el test (False = como IAG.py, que ya no lo tiene; True = como el IA-Qwen anterior)
 PREF_JOBS_TEST = ("job_ia_",)
 
 
 def cargar_temario_desplegable_txt():
-    ruta = Path("temario_tai.txt")
+    ruta = Path(RUTA_TEMARIO_TXT)
     temarios = []
     if not ruta.exists():
         return temarios
@@ -135,7 +524,7 @@ def cargar_temario_desplegable_txt():
 
 
 def agregar_tema_a_txt(bloque: str, grupo: str, tema: str):
-    ruta = Path("temario_tai.txt")
+    ruta = Path(RUTA_TEMARIO_TXT)
     bloque_buscado = bloque if bloque.startswith("[") else f"[{bloque}]"
     grupo_buscado = grupo if grupo.startswith("-") else f"- {grupo}"
     tema_buscado = tema if tema.startswith("Tema") else f"Tema {tema}"
@@ -158,7 +547,7 @@ def db(path):
 
 
 @st.cache_resource
-def inicializar_dbs():
+def inicializar_dbs(usuario: str):
     with db(DB_APUNTES) as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS bloques (
@@ -268,14 +657,14 @@ def inicializar_dbs():
     return True
 
 
-inicializar_dbs()
+inicializar_dbs(USUARIO)
 
 
 _RE_PIE_TAI = re.compile(r"\s*\b\d{4}\s*[-–—]\s*TAI(?:\s*[-–—]\s*[A-Z]{1,3}\b)?")
 
 
 @st.cache_resource(show_spinner=False)
-def limpiar_pies_bd():
+def limpiar_pies_bd(usuario: str):
     """Una vez por arranque: quita de enunciados y opciones ya guardados el pie de página del PDF
     ('2019 – TAI - LI') que se coló al extraer las preguntas."""
     try:
@@ -295,7 +684,10 @@ def limpiar_pies_bd():
     return True
 
 
-limpiar_pies_bd()
+limpiar_pies_bd(USUARIO)
+
+if ONLINE:
+    barra_usuario()
 
 
 # ==========================================
@@ -308,7 +700,7 @@ def _sin_acentos(txt: str) -> str:
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def cargar_apuntes():
+def cargar_apuntes(usuario: str):
     with db(DB_APUNTES) as conn:
         filas = conn.execute(
             "SELECT id, titulo_etiquetas, contenido_bloque FROM bloques"
@@ -328,7 +720,7 @@ def buscar_apuntes(busq1: str, busq2: str):
     b1 = _sin_acentos(busq1).strip()
     palabras2 = _sin_acentos(busq2).split()
     salida = []
-    for bid, etq, cont, t_low, palabras, c_low in cargar_apuntes():
+    for bid, etq, cont, t_low, palabras, c_low in cargar_apuntes(USUARIO):
         # campo 1: título exacto, palabra del título, o palabra que empieza así
         pasa1 = (not b1) or b1 == t_low or b1 in palabras or any(p.startswith(b1) for p in palabras)
         # campo 2: TODAS las palabras escritas deben estar en el contenido (en cualquier orden)
@@ -353,7 +745,7 @@ def parsear_tabla(contenido_tabla: str) -> pd.DataFrame:
 
 def cargar_glosario_externo():
     glosario = set()
-    ruta = Path("glosario.txt")
+    ruta = Path(RUTA_GLOSARIO)
     if ruta.exists():
         with open(ruta, "r", encoding="utf-8") as f:
             for linea in f:
@@ -376,20 +768,8 @@ if "glosario_externo" not in st.session_state:
 
 
 # ==========================================
-# IA (Ollama) + TRABAJOS EN SEGUNDO PLANO
+# IA (Gemini) + TRABAJOS EN SEGUNDO PLANO
 # ==========================================
-@st.cache_resource
-def get_client():
-    # max_retries=0: si una petición falla no se repite sola (en CPU duplicaría la espera)
-    cliente = OpenAI(base_url=f"{OLLAMA_URL}/v1", api_key="ollama", timeout=TIMEOUT_IA, max_retries=0)
-    try:
-        cliente._motor = "ollama"
-    except Exception:
-        pass
-    return cliente
-
-
-# ---- Gemini (solo para explicaciones) ----
 def _obtener_api_key():
     try:
         clave = st.secrets.get("GOOGLE_API_KEY", "")
@@ -419,32 +799,21 @@ class LimitadorRPM:
 
 
 @st.cache_resource
-def _crear_cliente_gemini(clave: str):
-    cliente = OpenAI(base_url=GEMINI_BASE_URL, api_key=clave, timeout=GEMINI_TIMEOUT, max_retries=0)
+def get_limitador():
+    return LimitadorRPM(GEMINI_RPM)
+
+
+@st.cache_resource
+def get_client():
+    clave = _obtener_api_key()
+    if not clave:
+        raise RuntimeError("Falta GOOGLE_API_KEY en .streamlit/secrets.toml")
+    cliente = OpenAI(base_url=GEMINI_BASE_URL, api_key=clave)
     try:
-        cliente._motor = "gemini"
-        cliente._limitador = LimitadorRPM(GEMINI_RPM)
+        cliente._limitador = get_limitador()
     except Exception:
         pass
     return cliente
-
-
-def get_client_explicaciones():
-    """Gemini si está activado y hay clave; si no, el cliente de Ollama."""
-    if EXPLICACIONES_CON_GEMINI:
-        clave = _obtener_api_key()
-        if clave:
-            return _crear_cliente_gemini(clave)
-    return get_client()
-
-
-def _es_gemini(client) -> bool:
-    return getattr(client, "_motor", "") == "gemini"
-
-
-def _tk(client, local: int, gemini: int) -> int:
-    """Límite de tokens según el motor: Gemini admite respuestas más largas que el modelo local."""
-    return gemini if _es_gemini(client) else local
 
 
 def _es_429(e) -> bool:
@@ -453,6 +822,7 @@ def _es_429(e) -> bool:
 
 
 def _cuota_irrecuperable(e) -> bool:
+    """Cuota diaria agotada o modelo sin cuota en tu plan: esperar un minuto no sirve."""
     msg = str(e).lower()
     return "perday" in msg or "per day" in msg or "limit: 0" in msg
 
@@ -465,37 +835,15 @@ def _segundos_reintento(e, por_defecto: float) -> float:
     return por_defecto
 
 
-def _crear_completion(client, **kwargs):
-    """chat.completions.create de Gemini con reasoning_effort y reintentos ante límite de peticiones (429)."""
-    kwargs["max_tokens"] = max(int(kwargs.get("max_tokens", 64)), 64)  # el razonamiento también cuenta como tokens
-    usar_reasoning = bool(GEMINI_REASONING)
-    limitador = getattr(client, "_limitador", None)
-    for intento in range(GEMINI_REINTENTOS_429 + 1):
-        extra = {"reasoning_effort": GEMINI_REASONING} if usar_reasoning else {}
-        if limitador is not None:
-            limitador.esperar()
-        try:
-            return client.chat.completions.create(**kwargs, **extra)
-        except Exception as e:
-            msg = str(e).lower()
-            if usar_reasoning and ("reasoning" in msg or "thinking" in msg) and not _es_429(e):
-                usar_reasoning = False
-                continue
-            if _es_429(e) and not _cuota_irrecuperable(e) and intento < GEMINI_REINTENTOS_429:
-                time.sleep(_segundos_reintento(e, 8 * (intento + 1)))
-                continue
-            raise
-
-
-def _msg_error_ia(e) -> str:
-    base = f"Error de conexión con la IA: {e}"
+def _msg_error_gemini(e) -> str:
+    base = f"Error de conexión con Gemini: {e}"
     if not _es_429(e):
         return base
     if _cuota_irrecuperable(e):
-        return (base + " — Cuota diaria de Gemini agotada (o este modelo no está en tu plan gratuito). Esperar no sirve: "
-                "prueba mañana o pon EXPLICACIONES_CON_GEMINI = False para usar solo Ollama.")
-    return (base + " — Has superado el límite de peticiones por minuto de Gemini. Espera un minuto y vuelve a "
-            "intentarlo (o baja GEMINI_RPM).")
+        return (base + " — Cuota diaria agotada (o este modelo no está en tu plan gratuito). Esperar no sirve: "
+                "cambia MODELO_IA, prueba mañana o activa la facturación en Google AI Studio.")
+    return (base + " — Has superado el límite de peticiones por minuto. Espera un minuto y vuelve a intentarlo "
+            "(o baja GEMINI_RPM).")
 
 
 @st.cache_resource
@@ -508,26 +856,32 @@ def get_executor_test():
     return ThreadPoolExecutor(max_workers=1)
 
 
-def _precalentar_modelo(modelo: str):
-    """Carga el modelo en memoria y le dice a Ollama que NO lo descargue (keep_alive=-1)."""
-    try:
-        req = urllib.request.Request(
-            f"{OLLAMA_URL}/api/generate",
-            data=json.dumps({"model": modelo, "prompt": "", "keep_alive": -1}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        urllib.request.urlopen(req, timeout=180).read()
-    except Exception:
-        pass
+def _crear_completion(client, **kwargs):
+    """chat.completions.create con reasoning_effort y reintentos ante límite de peticiones (429)."""
+    kwargs["max_tokens"] = max(int(kwargs.get("max_tokens", 64)), 64)  # el razonamiento también cuenta como tokens
+    usar_reasoning = bool(GEMINI_REASONING)
+    limitador = getattr(client, "_limitador", None)
+    for intento in range(GEMINI_REINTENTOS_429 + 1):
+        extra = {"reasoning_effort": GEMINI_REASONING} if usar_reasoning else {}
+        if limitador is not None:
+            limitador.esperar()
+        try:
+            return client.chat.completions.create(**kwargs, **extra)
+        except Exception as e:
+            msg = str(e).lower()
+            if usar_reasoning and ("reasoning" in msg or "thinking" in msg) and not _es_429(e):
+                usar_reasoning = False  # el modelo no admite ese nivel: reintenta sin él
+                continue
+            if _es_429(e) and not _cuota_irrecuperable(e) and intento < GEMINI_REINTENTOS_429:
+                time.sleep(_segundos_reintento(e, 8 * (intento + 1)))
+                continue
+            raise
 
 
-@st.cache_resource
-def iniciar_precalentamiento(modelo: str):
-    threading.Thread(target=_precalentar_modelo, args=(modelo,), daemon=True).start()
-    return True
-
-
-iniciar_precalentamiento(MODELO_IA)
+if not _obtener_api_key():
+    st.error("Falta la clave de Gemini. Crea `.streamlit/secrets.toml` junto a este script con la línea "
+             "`GOOGLE_API_KEY = \"tu_clave\"` y vuelve a lanzar la app.")
+    st.stop()
 
 
 class Job:
@@ -577,78 +931,45 @@ def llamar_ia_con_reintentos(prompt: str, max_tokens: int = 300, max_reintentos:
                 model=MODELO_IA,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=0.9,
             )
             if stop:
                 kwargs["stop"] = stop
-            response = client.chat.completions.create(**kwargs)
+            response = _crear_completion(client, **kwargs)
             return response.choices[0].message.content or "", None
         except Exception as e:
             if intento < max_reintentos - 1:
                 continue
-            return None, f"Error de conexión con Ollama: {e}"
+            return None, _msg_error_gemini(e)
     return None, "Error desconocido"
 
 
-def _stream_chat(mensajes, max_tokens: int, client=None, info=None):
+def stream_ia(prompt: str, max_tokens: int = 130, client=None):
     client = client or get_client()
-    if _es_gemini(client):
-        emitido = False
-        try:
-            stream = _crear_completion(
-                client, model=GEMINI_MODELO, messages=mensajes, max_tokens=max_tokens, stream=True,
-            )
-            for chunk in stream:
-                if not chunk.choices:
-                    continue
-                ch = chunk.choices[0]
-                if ch.delta.content:
-                    emitido = True
-                    yield ch.delta.content
-                if info is not None and ch.finish_reason == "length":
-                    info["cortado"] = True
-            return
-        except Exception as e:
-            if emitido:
-                raise  # ya se mostró texto: no se mezcla con otro motor
-            if info is not None:
-                info["gemini_fallo"] = str(e)
-            client = get_client()  # sin conexión, sin cuota, etc.: se sigue con Ollama
-    stream = client.chat.completions.create(
+    stream = _crear_completion(
+        client,
         model=MODELO_IA,
-        messages=mensajes,
+        messages=[{"role": "user", "content": prompt}],
         max_tokens=max_tokens,
-        temperature=0.2,
-        top_p=0.9,
         stream=True,
     )
     for chunk in stream:
-        if not chunk.choices:
-            continue
-        ch = chunk.choices[0]
-        if ch.delta.content:
-            yield ch.delta.content
-        if info is not None and ch.finish_reason == "length":
-            info["cortado"] = True
+        if chunk.choices and chunk.choices[0].delta.content:
+            yield chunk.choices[0].delta.content
 
 
-def stream_ia(prompt: str, max_tokens: int = 130, client=None, info=None):
-    return _stream_chat([{"role": "user", "content": prompt}], max_tokens, client, info)
-
-
-def stream_ia_mensajes(mensajes, max_tokens: int = 450, client=None, info=None):
+def stream_ia_mensajes(mensajes, max_tokens: int = 700, client=None):
     """Como stream_ia, pero con una conversación completa (system + turnos user/assistant)."""
-    return _stream_chat(mensajes, max_tokens, client, info)
-
-
-def _cortar_en_frase(txt: str) -> str:
-    """Si la respuesta se truncó por límite de tokens, la recorta hasta la última frase/línea completa."""
-    t = (txt or "").rstrip()
-    m = re.match(r"^(.*[.!?\n])", t, flags=re.DOTALL)
-    if m and len(m.group(1)) >= 0.3 * len(t):
-        return m.group(1).rstrip()
-    return t + "…"
+    client = client or get_client()
+    stream = _crear_completion(
+        client,
+        model=MODELO_IA,
+        messages=mensajes,
+        max_tokens=max_tokens,
+        stream=True,
+    )
+    for chunk in stream:
+        if chunk.choices and chunk.choices[0].delta.content:
+            yield chunk.choices[0].delta.content
 
 
 def rerun_local():
@@ -834,28 +1155,37 @@ def generar_pregunta(prompt: str, client=None, intentos: int = 3, temperature: f
     return None, "Error al formatear la pregunta. Pulsa de nuevo."
 
 
-def verificar_pregunta(enun: str, ops: str, correcta: str, client=None):
-    """Segunda opinión: la IA resuelve la pregunta sin ver la respuesta marcada.
-    Devuelve (ok, letra_verificador). Si no se puede verificar (error de conexión) se acepta."""
-    prompt = (
-        "Eres un examinador experto en informática (nivel TAI). Resuelve por tu cuenta esta pregunta tipo test.\n\n"
-        f"{enun}\n{ops}\n\n"
-        "Responde ÚNICAMENTE con la letra de la opción correcta (A, B, C o D). "
-        "Si ninguna opción es correcta, si hay más de una correcta o si alguna opción contiene un dato "
-        "inventado o inexistente, responde X."
+def verificar_preguntas_lote(preguntas, client=None):
+    """Segunda opinión en UNA sola llamada: la IA resuelve todas las preguntas sin ver la respuesta marcada.
+    Devuelve los índices de las preguntas dudosas (respuesta distinta, o X = ninguna/varias/dato inventado)."""
+    if not preguntas:
+        return []
+    bloques = "\n\n".join(
+        f"[{i + 1}]\n{p['enunciado']}\n{p['opciones']}" for i, p in enumerate(preguntas)
     )
-    txt, err = llamar_ia_con_reintentos(prompt, max_tokens=8, client=client, temperature=0.0)
+    prompt = (
+        "Eres un examinador experto en informática (nivel TAI). Resuelve por tu cuenta cada pregunta tipo test.\n"
+        "Responde ÚNICAMENTE con una línea por pregunta con este formato: 1:C (número y letra de la opción correcta). "
+        "Si ninguna opción es correcta, si hay más de una correcta o si alguna opción contiene un dato inventado "
+        "o inexistente, pon X en lugar de la letra.\n\n" + bloques
+    )
+    txt, err = llamar_ia_con_reintentos(
+        prompt, max_tokens=40 + 10 * len(preguntas), client=client, temperature=0.0
+    )
     if err or not txt:
-        return True, ""
-    m = re.search(r"\b([A-DX])\b", txt.upper())
-    if not m:
-        return True, ""
-    return m.group(1) == correcta.upper(), m.group(1)
+        return []  # no se pudo verificar: se aceptan
+    resp = dict(re.findall(r"(\d+)\s*[:\-\.\)]\s*([A-Da-dXx])\b", txt))
+    dudosas = []
+    for i, p in enumerate(preguntas):
+        letra = resp.get(str(i + 1), "").upper()
+        if letra and letra != p["correcta"].upper():
+            dudosas.append((i, letra))
+    return dudosas
 
 
 def _log_debug(titulo: str, texto: str):
     try:
-        with open("debug_examen.log", "a", encoding="utf-8") as f:
+        with open(RUTA_DEBUG_LOG, "a", encoding="utf-8") as f:
             f.write(f"\n===== {time.strftime('%H:%M:%S')} · {titulo} =====\n{texto}\n")
     except Exception:
         pass
@@ -918,17 +1248,7 @@ def _muy_parecida(enun: str, previos) -> bool:
         return False
     for p in previos:
         b = {w for w in _norm(p).split() if len(w) > 3}
-        if b and len(a & b) / len(a | b) >= 0.45:
-            return True
-    return False
-
-
-def _opciones_parecidas(ops: str, previas) -> bool:
-    """True si el conjunto de opciones coincide (>=75%) con el de una pregunta ya aceptada."""
-    a = {_norm(l.split(")", 1)[-1]) for l in ops.split("\n") if l.strip()}
-    for p in previas:
-        b = {_norm(l.split(")", 1)[-1]) for l in p.split("\n") if l.strip()}
-        if a and b and len(a & b) / len(a | b) >= 0.75:
+        if b and len(a & b) / len(a | b) >= 0.8:
             return True
     return False
 
@@ -937,56 +1257,61 @@ def trabajo_examen(job, tema_id, client):
     preguntas = []
     f_formato = 0
     f_repetidas = 0
-    f_incoherentes = 0
-    intentos_sub = {}
+    f_dudosas = 0
     job.total = NUM_PREGUNTAS_EXAMEN
     try:
         pendientes = list(_generar_subtemas(tema_id, NUM_PREGUNTAS_EXAMEN, client))
-        while len(preguntas) < NUM_PREGUNTAS_EXAMEN and pendientes:
-            subtema = pendientes.pop(0)
-            evitar = "\n".join(f"- {p['enunciado']}" for p in preguntas)
-            extra = (
-                f"Esta pregunta debe tratar EXCLUSIVAMENTE sobre este aspecto concreto del tema: «{subtema}».\n"
-                "Basa la pregunta en hechos técnicos ampliamente conocidos y verificables; "
-                "si no estás seguro de un dato, no lo uses."
-            )
-            prompt = preparar_prompt_tutor(tema_id, evitar=evitar, extra_instr=extra)
-            crudos = []
-            parsed, err = generar_pregunta(prompt, client, intentos=2, log=crudos)
-            if parsed is None:
-                if err and err.startswith("Error de conexión"):
-                    job.error = err
-                    break
-                f_formato += 1
-                for c in crudos:
-                    _log_debug(f"FORMATO INCORRECTO ({subtema})", c)
-                continue
-            enun, ops, corr = parsed
-            if (_muy_parecida(enun, [p["enunciado"] for p in preguntas])
-                    or _opciones_parecidas(ops, [p["opciones"] for p in preguntas])):
-                f_repetidas += 1
-                _log_debug(f"REPETIDA ({subtema})", f"{enun}\n{ops}\nCORRECTA: {corr}")
-                intentos_sub[subtema] = intentos_sub.get(subtema, 0) + 1
-                if intentos_sub[subtema] < 3:
-                    pendientes.append(subtema)
-                continue
-            ok_ver, letra_ver = verificar_pregunta(enun, ops, corr, client)
-            if not ok_ver:
-                f_incoherentes += 1
-                _log_debug(f"INCOHERENTE ({subtema}) marcada {corr}, verificador {letra_ver}", f"{enun}\n{ops}")
-                intentos_sub[subtema] = intentos_sub.get(subtema, 0) + 1
-                if intentos_sub[subtema] < 3:
-                    pendientes.append(subtema)  # lo intenta de nuevo con una pregunta distinta
-                continue
-            preguntas.append({"enunciado": enun, "opciones": ops, "correcta": corr})
+        desde = 0  # a partir de aquí las preguntas aún no están verificadas
+        for ronda in range(3):
+            while len(preguntas) < NUM_PREGUNTAS_EXAMEN and pendientes:
+                subtema = pendientes.pop(0)
+                evitar = "\n".join(f"- {p['enunciado']}" for p in preguntas)
+                extra = (
+                    f"Esta pregunta debe tratar EXCLUSIVAMENTE sobre este aspecto concreto del tema: «{subtema}».\n"
+                    "Basa la pregunta en hechos técnicos ampliamente conocidos y verificables; "
+                    "si no estás seguro de un dato, no lo uses."
+                )
+                prompt = preparar_prompt_tutor(tema_id, evitar=evitar, extra_instr=extra)
+                crudos = []
+                parsed, err = generar_pregunta(prompt, client, intentos=2, log=crudos)
+                if parsed is None:
+                    if err and err.startswith("Error de conexión"):
+                        job.error = err
+                        break
+                    f_formato += 1
+                    for c in crudos:
+                        _log_debug(f"FORMATO INCORRECTO ({subtema})", c)
+                    continue
+                enun, ops, corr = parsed
+                if _muy_parecida(enun, [p["enunciado"] for p in preguntas]):
+                    f_repetidas += 1
+                    _log_debug(f"REPETIDA ({subtema})", f"{enun}\n{ops}\nCORRECTA: {corr}")
+                    continue
+                preguntas.append({"enunciado": enun, "opciones": ops, "correcta": corr})
+                job.progreso = len(preguntas)
+
+            if job.error:
+                break
+
+            nuevas = preguntas[desde:]
+            dudosas = verificar_preguntas_lote(nuevas, client)
+            if not dudosas:
+                break
+            for i, letra in sorted(dudosas, reverse=True):
+                p = preguntas.pop(desde + i)
+                f_dudosas += 1
+                _log_debug(f"DUDOSA (marcada {p['correcta']}, verificador {letra})", f"{p['enunciado']}\n{p['opciones']}")
             job.progreso = len(preguntas)
+            desde = len(preguntas)
+            if ronda < 2:
+                pendientes = list(_generar_subtemas(tema_id, len(dudosas) + 1, client))
 
         if not job.error:
             if len(preguntas) < NUM_PREGUNTAS_EXAMEN:
                 job.error = (
                     f"Solo se pudieron generar {len(preguntas)} de {NUM_PREGUNTAS_EXAMEN} preguntas "
-                    f"(formato incorrecto: {f_formato}, repetidas: {f_repetidas}, descartadas por dudosas: {f_incoherentes}). Vuelve a intentarlo. "
-                    "Detalles en debug_examen.log."
+                    f"(formato incorrecto: {f_formato}, repetidas: {f_repetidas}, descartadas por dudosas: {f_dudosas}). "
+                    "Vuelve a intentarlo. Detalles en debug_examen.log."
                 )
             else:
                 guardar_examen(tema_id, {
@@ -1016,21 +1341,13 @@ def trabajo_corregir_examen(job, tema_id, examen, client):
                 f"La opción correcta según la pregunta es la {p['correcta']}) {txt_ok}. "
                 f"El alumno marcó {('la ' + resp + ') ' + txt_al) if resp else 'ninguna'}.\n"
                 f"Explica en un máximo de 3 líneas cortas por qué la {p['correcta']}) {txt_ok} es la correcta y por qué falla la opción del alumno. "
-                "No repitas las opciones, no te contradigas y no cuestiones cuál es la correcta."
+                "No repitas las opciones y no te contradigas. Si la opción marcada como correcta es técnicamente falsa o la pregunta es "
+                "ambigua, di SOLO una línea que empiece por «⚠️ Posible error en la pregunta:» y explica el motivo."
             )
-            if _es_gemini(client):
-                prompt = prompt.replace(
-                    "no te contradigas y no cuestiones cuál es la correcta.",
-                    "no te contradigas. Si la opción marcada como correcta es técnicamente falsa o la pregunta es "
-                    "ambigua, di SOLO una línea que empiece por «⚠️ Posible error en la pregunta:» y explica el motivo.",
-                )
-            info = {}
-            for trozo in stream_ia(prompt, _tk(client, TOKENS_EVALUACION, 130), client, info):
+            for trozo in stream_ia(prompt, TOKENS_EVALUACION, client):
                 job.explicaciones[i] += trozo
-            if info.get("cortado"):
-                job.explicaciones[i] = _cortar_en_frase(job.explicaciones[i])
     except Exception as e:
-        job.error = _msg_error_ia(e)
+        job.error = _msg_error_gemini(e)
     try:
         actual = cargar_examen(tema_id)
         if actual:
@@ -1044,30 +1361,22 @@ def trabajo_corregir_examen(job, tema_id, examen, client):
 
 def trabajo_ia_test(job, prompt, max_tokens, client, cachear_id=None):
     try:
-        info = {}
-        for trozo in stream_ia(prompt, max_tokens, client, info):
+        for trozo in stream_ia(prompt, max_tokens, client):
             job.texto += trozo
-        if info.get("cortado"):
-            job.texto = _cortar_en_frase(job.texto)
-        if info.get("gemini_fallo") and job.texto:
-            job.texto += "\n\n_(Gemini no respondió: explicación generada en local.)_"
-        elif cachear_id and job.texto:
-            guardar_explicacion(cachear_id, job.texto)  # solo se guarda lo que ha hecho el motor elegido
+        if cachear_id and job.texto:
+            guardar_explicacion(cachear_id, job.texto)
     except Exception as e:
-        job.error = _msg_error_ia(e)
+        job.error = _msg_error_gemini(e)
     finally:
         job.done = True
 
 
 def trabajo_ia_seguimiento(job, mensajes, max_tokens, client):
     try:
-        info = {}
-        for trozo in stream_ia_mensajes(mensajes, max_tokens, client, info):
+        for trozo in stream_ia_mensajes(mensajes, max_tokens, client):
             job.texto += trozo
-        if info.get("cortado"):
-            job.texto = _cortar_en_frase(job.texto)
     except Exception as e:
-        job.error = _msg_error_ia(e)
+        job.error = _msg_error_gemini(e)
     finally:
         job.done = True
 
@@ -1464,6 +1773,11 @@ _HTML_COMP_APUNTE = r'''<!DOCTYPE html>
   .cod .linea { padding: 0 2px; border-radius: 3px; }
   .cod .linea:hover { background: rgba(128,128,128,.18); }
   td.celdacod { background: rgba(128,128,128,.14); font-family: "Source Code Pro", Menlo, Consolas, monospace; font-size: 14px; }
+  .azul { background: #1d4ed8; color: #fff; border-radius: 8px; padding: 10px 14px; margin: 4px 0; }
+  .azul .linea { padding: 0 2px; border-radius: 3px; }
+  .azul .linea:hover { background: rgba(255,255,255,.18); }
+  td.celdaz { background: #1d4ed8; color: #fff; }
+  td.celdaz:hover { background: #1e40af; }
   #menu { position: fixed; display: none; z-index: 10; min-width: 230px; padding: 4px; border-radius: 8px;
           background: #fff; border: 1px solid rgba(128,128,128,.45); box-shadow: 0 4px 14px rgba(0,0,0,.25); }
   #menu button { display: block; width: 100%; text-align: left; border: 0; background: transparent; color: #31333F;
@@ -1483,6 +1797,8 @@ _HTML_COMP_APUNTE = r'''<!DOCTYPE html>
   const fmt = (t) => esc(t).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
   const esCod = (t) => /^`[^`]+`$/.test(t.trim());                    // línea en cursiva: `texto`
   const quitaCod = (t) => { const m = t.match(/^(\s*)`([^`]+)`\s*$/); return m ? m[1] + m[2] : t; };
+  const esAz = (t) => /^==[^=](.*[^=])?==$/.test(t.trim());           // línea blanca sobre azul: ==texto==
+  const quitaAz = (t) => { const m = t.match(/^(\s*)==([^=](?:.*[^=])?)==\s*$/); return m ? m[1] + m[2] : t; };
 
   function posDosPuntos(t) {
     for (let i = 0; i < t.length; i++) {
@@ -1500,16 +1816,20 @@ _HTML_COMP_APUNTE = r'''<!DOCTYPE html>
       res.push(["quitar", "Quitar negrita de las " + n + " líneas"]);
       res.push(["cursiva", "Cursiva en las " + n + " líneas seleccionadas"]);
       res.push(["quitar_cursiva", "Quitar cursiva de las " + n + " líneas"]);
+      res.push(["azul", "Blanco sobre azul en las " + n + " líneas"]);
+      res.push(["quitar_azul", "Quitar azul de las " + n + " líneas"]);
       return res;
     }
     if (!core) return res;
-    if (esCod(core)) { res.push(["quitar_cursiva", "Quitar cursiva"]); return res; }
+    if (esCod(core)) { res.push(["quitar_cursiva", "Quitar cursiva"]); res.push(["azul", "Texto blanco sobre fondo azul"]); return res; }
+    if (esAz(core)) { res.push(["quitar_azul", "Quitar azul"]); res.push(["cursiva", "Cursiva (fondo gris)"]); return res; }
     if (!(core.startsWith("**") && core.endsWith("**") && core.indexOf("**", 2) === core.length - 2))
       res.push(["linea", "Negrita en toda la línea"]);
     const i = posDosPuntos(core);
     if (i > 0 && !/^\*\*[^*]*:\*\*/.test(core)) res.push(["antes", "Negrita solo antes de «:»"]);
     if (raw.indexOf("**") >= 0) res.push(["quitar", "Quitar negrita"]);
     res.push(["cursiva", "Cursiva (fondo gris)"]);
+    res.push(["azul", "Texto blanco sobre fondo azul"]);
     return res;
   }
 
@@ -1602,6 +1922,7 @@ _HTML_COMP_APUNTE = r'''<!DOCTYPE html>
           const span = nSpan > 1 ? ` colspan="${nSpan}"` : "";
           const k = j + nSpan - 1;   // última columna que cubre la celda
           const tir = k < maxCols - 1 ? `<div class="rs" data-k="${k}" title="Arrastra para cambiar el ancho (doble clic: ajuste automático)"></div>` : "";
+          if (esAz(c)) return `<td class="celdaz"${span} data-l="${i}" data-c="${j}">${esc(quitaAz(c))}${tir}</td>`;
           return esCod(c)
             ? `<td class="celdacod"${span} data-l="${i}" data-c="${j}">${esc(quitaCod(c))}${tir}</td>`
             : `<td${span} data-l="${i}" data-c="${j}">${fmt(c) || "&nbsp;"}${tir}</td>`;
@@ -1609,10 +1930,16 @@ _HTML_COMP_APUNTE = r'''<!DOCTYPE html>
       });
       h += "</table>";
     } else {
-      let grupo = [];  // líneas en cursiva consecutivas: forman un único bloque gris
-      const volcar = () => { if (grupo.length) { h += '<div class="cod">' + grupo.join("") + "</div>"; grupo = []; } };
+      let grupo = [], tipo = null;  // líneas en cursiva (bloque gris) o en azul consecutivas: forman un único bloque
+      const volcar = () => { if (grupo.length) { h += '<div class="' + (tipo === "az" ? "azul" : "cod") + '">' + grupo.join("") + "</div>"; grupo = []; } tipo = null; };
       lineas.forEach((l, i) => {
-        if (esCod(l)) { grupo.push(`<div class="linea" data-l="${i}" data-c="0">${esc(quitaCod(l))}</div>`); return; }
+        const t = esCod(l) ? "cod" : (esAz(l) ? "az" : null);
+        if (t) {
+          if (tipo !== t) volcar();
+          tipo = t;
+          grupo.push(`<div class="linea" data-l="${i}" data-c="0">${esc(t === "cod" ? quitaCod(l) : quitaAz(l))}</div>`);
+          return;
+        }
         volcar();
         h += `<div class="linea" data-l="${i}" data-c="0">${fmt(l) || "&nbsp;"}</div>`;
       });
@@ -1711,6 +2038,7 @@ def _pos_dos_puntos(txt: str):
 
 
 _RE_CURSIVA = re.compile(r"^`[^`]+`$")
+_RE_AZUL = re.compile(r"^==[^=](.*[^=])?==$")
 
 
 def _es_cursiva(txt: str) -> bool:
@@ -1718,11 +2046,32 @@ def _es_cursiva(txt: str) -> bool:
     return bool(_RE_CURSIVA.match((txt or "").strip()))
 
 
+def _es_azul(txt: str) -> bool:
+    """Una línea en blanco sobre azul se guarda envuelta en ==dobles igual== (se ve como un bloque azul)."""
+    return bool(_RE_AZUL.match((txt or "").strip()))
+
+
+def _azul_celda(txt: str, modo: str) -> str:
+    m = re.match(r"^(\s*)(.*?)(\s*)$", txt, flags=re.DOTALL)
+    ini, nucleo, fin = m.groups()
+    if modo == "quitar_azul":
+        return f"{ini}{nucleo[2:-2] if _es_azul(nucleo) else nucleo}{fin}"
+    if not nucleo or _es_azul(nucleo):
+        return txt
+    if _es_cursiva(nucleo):  # el azul y la cursiva no se mezclan: el azul sustituye a la cursiva
+        nucleo = nucleo[1:-1]
+    limpio = nucleo.replace("**", "").replace("`", "").strip()
+    envuelto = f"=={limpio}=="
+    return f"{ini}{envuelto}{fin}" if _es_azul(envuelto) else txt
+
+
 def _cursiva_celda(txt: str, modo: str) -> str:
     m = re.match(r"^(\s*)(.*?)(\s*)$", txt, flags=re.DOTALL)
     ini, nucleo, fin = m.groups()
     if modo == "quitar_cursiva":
         return f"{ini}{nucleo[1:-1] if _es_cursiva(nucleo) else nucleo}{fin}"
+    if _es_azul(nucleo):  # la cursiva sustituye al azul
+        nucleo = nucleo[2:-2]
     if not nucleo or _es_cursiva(nucleo):
         return txt
     limpio = nucleo.replace("**", "").replace("`", "")
@@ -1732,6 +2081,8 @@ def _cursiva_celda(txt: str, modo: str) -> str:
 def _negrita_celda(txt: str, modo: str) -> str:
     if modo in ("cursiva", "quitar_cursiva"):
         return _cursiva_celda(txt, modo)
+    if modo in ("azul", "quitar_azul"):
+        return _azul_celda(txt, modo)
     if modo == "quitar":
         return txt.replace("**", "")
     m = re.match(r"^(\s*)(.*?)(\s*)$", txt, flags=re.DOTALL)
@@ -1753,7 +2104,7 @@ def _cambiar_columnas_fila(fila: str, modo: str) -> str:
     fila_col: añade una celda vacía al final de la fila."""
     if modo == "fila_col":
         return fila + "\t"
-    partes, hay_cursiva = [], False
+    partes, hay_cursiva, hay_azul = [], False, False
     for c in fila.split("\t"):
         c = c.strip()
         if not c:
@@ -1761,10 +2112,16 @@ def _cambiar_columnas_fila(fila: str, modo: str) -> str:
         if _es_cursiva(c):
             hay_cursiva = True
             c = c[1:-1]
+        elif _es_azul(c):
+            hay_azul = True
+            c = c[2:-2]
         partes.append(c)
     unido = " ".join(partes)
     if hay_cursiva and unido.strip():
         return f"`{unido.replace('`', '')}`"
+    if hay_azul and unido.strip():
+        envuelto = f"=={unido}=="
+        return envuelto if _es_azul(envuelto) else unido
     return unido
 
 
@@ -1776,10 +2133,10 @@ def _aplicar_negrita(cont: str, linea: int, celda: int, modo: str, hasta=None) -
         lineas[linea] = _cambiar_columnas_fila(lineas[linea], modo)
         return "\n".join(lineas)
     if hasta is not None:  # varias líneas seleccionadas: el formato se aplica a todas
-        es_cursiva_modo = modo in ("cursiva", "quitar_cursiva")
+        es_cursiva_modo = modo in ("cursiva", "quitar_cursiva", "azul", "quitar_azul")
         for i in range(linea, min(max(hasta, linea), len(lineas) - 1) + 1):
-            if not es_cursiva_modo and _es_cursiva(lineas[i]):
-                continue  # las líneas en cursiva no llevan negrita
+            if not es_cursiva_modo and (_es_cursiva(lineas[i]) or _es_azul(lineas[i])):
+                continue  # las líneas en cursiva o en azul no llevan negrita
             lineas[i] = _negrita_celda(lineas[i], modo)
         return "\n".join(lineas)
     celdas = lineas[linea].split("\t")
@@ -1821,9 +2178,9 @@ def mostrar_apunte_negrita(bid, cont, clave):
 
 
 AYUDA_NEGRITA = (
-    "💡 Botón derecho sobre una línea del apunte: negrita (toda la línea o lo que va antes de «:») o cursiva con fondo gris. "
+    "💡 Botón derecho sobre una línea del apunte: negrita (toda la línea o lo que va antes de «:»), cursiva con fondo gris o texto blanco sobre fondo azul. "
     "En las tablas también puedes quitar o añadir columnas solo en la fila donde haces clic. "
-    "Si seleccionas varias líneas con el ratón y haces clic derecho dentro de la selección, el formato se aplica a todas (la cursiva las junta en un solo bloque)."
+    "Si seleccionas varias líneas con el ratón y haces clic derecho dentro de la selección, el formato se aplica a todas (la cursiva y el azul las juntan en un solo bloque)."
 )
 
 
@@ -1831,6 +2188,54 @@ def mostrar_bloque(bid, etq, cont, prefijo, nivel="###"):
     """Cada apunte va en su propio cajetín (con borde), con el título en negrita y sin línea final."""
     with st.container(border=True):
         _contenido_bloque(bid, etq, cont, prefijo)
+
+
+def _md_con_tablas(txt: str) -> str:
+    """Apunte con bloques ``` que además lleva tabuladores: las líneas con tabuladores (fuera de los
+    bloques de código) se convierten en tabla Markdown; dentro del código los tabuladores pasan a espacios."""
+    lineas = (txt or "").replace("\r\n", "\n").split("\n")
+    salida, tabla, dentro = [], [], False
+
+    def volcar_tabla():
+        if not tabla:
+            return
+        filas = [[c.strip().replace("|", "\\|") for c in f.split("\t")] for f in tabla]
+        n = max(len(f) for f in filas)
+        filas = [f + [""] * (n - len(f)) for f in filas]
+        if salida and salida[-1].strip():
+            salida.append("")
+        salida.append("| " + " | ".join(filas[0]) + " |")
+        salida.append("|" + "---|" * n)
+        salida.extend("| " + " | ".join(f) + " |" for f in filas[1:])
+        salida.append("")
+        tabla.clear()
+
+    for l in lineas:
+        if l.strip().startswith("```"):
+            volcar_tabla()
+            dentro = not dentro
+            salida.append(l)
+        elif dentro:
+            salida.append(l.replace("\t", "    "))
+        elif "\t" in l and l.strip():
+            tabla.append(l)
+        else:
+            volcar_tabla()
+            salida.append(l)
+    volcar_tabla()
+    # _con_saltos solo en los trozos que no son tabla (a una fila de tabla le estropearía el formato)
+    trozos, actual = [], []
+    for l in salida:
+        if l.startswith("|"):
+            if actual:
+                trozos.append(_con_saltos("\n".join(actual)))
+                actual = []
+            trozos.append(l)
+        else:
+            actual.append(l)
+    if actual:
+        trozos.append(_con_saltos("\n".join(actual)))
+    return "\n".join(trozos)
 
 
 def _contenido_bloque(bid, etq, cont, prefijo):
@@ -1861,7 +2266,7 @@ def _contenido_bloque(bid, etq, cont, prefijo):
     cont = formatear_apunte(cont)
     if "```" in cont:
         # apunte con bloque de código (XML, SQL, etc.): se pinta como Markdown aunque lleve tabuladores
-        st.markdown(_con_saltos(cont.replace("\t", "    ")))
+        st.markdown(_md_con_tablas(cont))
     else:
         mostrar_apunte_negrita(bid, cont, f"{prefijo}_{bid}")
 
@@ -1920,7 +2325,7 @@ def quitar_preguntas_repetidas(filas):
 
 
 @st.cache_data(show_spinner=False)
-def contar_repetidas_guardadas(n_preguntas: int, max_id: int) -> int:
+def contar_repetidas_guardadas(n_preguntas: int, max_id: int, usuario: str) -> int:
     """Cuántas preguntas guardadas están repetidas entre exámenes (n_preguntas y max_id solo invalidan la caché)."""
     with db(DB_TESTS) as conn:
         filas = conn.execute(
@@ -2270,7 +2675,7 @@ def agregar_a_glosario(termino: str) -> bool:
     termino = termino.strip().lower()
     if not termino or termino in st.session_state.glosario_externo:
         return False
-    ruta = Path("glosario.txt")
+    ruta = Path(RUTA_GLOSARIO)
     prefijo = ""
     if ruta.exists() and ruta.stat().st_size > 0:
         with open(ruta, "rb") as f:
@@ -2301,7 +2706,7 @@ def quitar_del_glosario(termino: str) -> int:
     """Quita el término de glosario.txt y borra de apuntes.db los apuntes titulados exactamente así.
     Devuelve cuántos apuntes se borraron."""
     t = termino.strip().lower()
-    ruta = Path("glosario.txt")
+    ruta = Path(RUTA_GLOSARIO)
     if ruta.exists():
         with open(ruta, "r", encoding="utf-8") as f:
             lineas = f.read().splitlines()
@@ -2375,7 +2780,7 @@ def _mensajes_seguimiento(texto_pregunta, correcta, explicacion, historial):
 
 
 def seccion_seguimiento(p_id, texto_pregunta, correcta, explicacion, job_ia):
-    """Chat bajo la explicación para repreguntar a la IA (ejemplos, versión más simple, etc.)."""
+    """Chat bajo la explicación para repreguntar a Gemini (ejemplos, versión más simple, etc.)."""
     clave_chat = f"chat_ia_{p_id}"
     historial = st.session_state.setdefault(clave_chat, [])
 
@@ -2417,8 +2822,7 @@ def seccion_seguimiento(p_id, texto_pregunta, correcta, explicacion, job_ia):
         mensajes = _mensajes_seguimiento(texto_pregunta, correcta, explicacion, historial)
         job = Job("ia", subtipo="seguimiento", p_id=p_id)
         st.session_state[f"job_ia_{p_id}"] = job
-        _cl = get_client_explicaciones()
-        get_executor_test().submit(trabajo_ia_seguimiento, job, mensajes, _tk(_cl, TOKENS_SEGUIMIENTO, 700), _cl)
+        get_executor_test().submit(trabajo_ia_seguimiento, job, mensajes, TOKENS_SEGUIMIENTO, get_client())
         st.rerun()
 
 
@@ -2526,11 +2930,11 @@ def mover_pregunta(p_id: int, destino: str):
 GRUPOS_TEST_POR_DEFECTO = ("Primera Parte", "Supuesto 2")
 
 
-def _puntuacion_sesion(aciertos: int, fallos: int, omitidas: int = 0):
-    """Acierto +3, fallo -2. Las preguntas omitidas con ⏩ restan PENALIZACION_OMITIDA (por defecto 0). El % compara
-    los puntos netos con los 3 puntos de cada acierto (6 bien, 2 mal: 18-4 = 14 → 14/18 = 77 %)."""
+def _puntuacion_sesion(aciertos: int, fallos: int):
+    """Acierto +3, fallo -2. Las preguntas omitidas con ⏩ no suman ni restan. El % compara los puntos
+    netos con los 3 puntos de cada acierto (6 bien, 2 mal: 18-4 = 14 → 14/18 = 77 %)."""
     brutos = 3 * aciertos
-    netos = brutos - 2 * fallos - PENALIZACION_OMITIDA * omitidas
+    netos = brutos - 2 * fallos
     pct = 0 if brutos <= 0 else max(0, min(100, int(100 * netos / brutos)))
     return netos, pct
 
@@ -2551,7 +2955,7 @@ def mostrar_estadisticas_sesion():
     a = st.session_state.get("aciertos_global", 0)
     f = st.session_state.get("fallos_global", 0)
     o = st.session_state.get("omitidas_global", 0)
-    netos, pct = _puntuacion_sesion(a, f, o)
+    netos, pct = _puntuacion_sesion(a, f)
     color = _color_pct(pct)
     st.markdown(
         f"<div style='font-size:0.9rem;margin:2px 0 4px 0'>"
@@ -2818,15 +3222,9 @@ def zona_test():
             st.error(f"Incorrecto. Marcaste {st.session_state.elegido_global}, era la {correcta}")
 
     with st.container(key="fila_acciones"):
-        if MOSTRAR_PISTA:
-            (
-                col_omitir, col_chk, col_input, col_add, col_edit, col_elim, col_pista, col_resolver,
-            ) = st.columns([1, 4, 3, 1, 1, 1, 2, 2], gap="small")  # ⏩1 · Responder4 · Término3 · ➕1 · ✏️1 · 🗑️1 · Pista2 · Resolver2 = 15
-        else:
-            (
-                col_omitir, col_chk, col_input, col_add, col_edit, col_elim, col_resolver,
-            ) = st.columns([1, 4, 3, 1, 1, 1, 2], gap="small")  # ⏩1 · Responder4 · Término3 · ➕1 · ✏️1 · 🗑️1 · Resolver2
-            col_pista = None
+        (
+            col_omitir, col_chk, col_input, col_add, col_edit, col_elim, col_resolver,
+        ) = st.columns([1, 4, 3, 1, 1, 1, 2], gap="small")  # ⏩1 · Responder4 · Término3 · ➕1 · ✏️1 · 🗑️1 · Resolver2
 
     def pasar_a_siguiente():
         st.session_state.idx_global += 1
@@ -2909,46 +3307,6 @@ def zona_test():
     texto_pregunta = formatear_pregunta(enunciado, op_a, op_b, op_c, op_d)
     job_ia = job_activo(f"job_ia_{p_id}")
 
-    if col_pista is not None:
-        with col_pista:
-            if st.button("💡 Pista", key=f"pista_{p_id}", use_container_width=True, disabled=job_ia is not None):
-                prompt = (
-                    "Eres un preparador de oposiciones de TAI (Técnico Auxiliar de Informática). "
-                    "Da al alumno 3 PISTAS TÉCNICAS sobre el tema CONCRETO de la pregunta, para que la resuelva "
-                    "por sí mismo sin decirle la respuesta.\n"
-                    f"(Información solo para ti: la opción correcta es la {correcta}. NUNCA la menciones, ni su letra, "
-                    "ni su texto, ni la insinúes.)\n\n"
-                    "PASO PREVIO: identifica el tema técnico exacto que pregunta el enunciado (por ejemplo: "
-                    "'VPN que trabajan a nivel de transporte', 'campos de la cabecera IPv6', 'tipos de RAID'). "
-                    "Las 3 pistas deben hablar de ESE tema y de su contenido técnico real, no del examen.\n\n"
-                    "Las 3 pistas, de menos a más reveladora:\n"
-                    "1. Concepto: explica el tema concreto de la pregunta (nómbralo tal cual, p. ej. 'una VPN a nivel de "
-                    "transporte') y en qué consiste.\n"
-                    "2. Clave: la característica técnica esencial que lo define y lo distingue de lo que hay en el "
-                    "resto de niveles/categorías (capas OSI, puertos, qué cifra, dónde se aplica, etc.), sin atribuirla "
-                    "a ninguna opción concreta.\n"
-                    "3. Método: un criterio práctico para descartar o confirmar opciones aplicando esa clave "
-                    "(qué debe cumplir una opción para encajar y qué opciones se descartan por pertenecer a otro "
-                    "nivel o categoría), sin decir cuál es la correcta.\n\n"
-                    "REGLAS ESTRICTAS:\n"
-                    "- PROHIBIDO escribir frases genéricas del tipo 'trata sobre...', 'mide tu conocimiento sobre...', "
-                    "'pone a prueba...', 'la pregunta evalúa...'. Ve directo al contenido técnico.\n"
-                    "- Escribe afirmaciones claras, NO preguntas retóricas.\n"
-                    "- Cada pista aporta información nueva y concreta (nombres de conceptos, niveles, mecanismos); "
-                    "nada de generalidades vacías.\n"
-                    "- Puedes citar nombres de protocolos o tecnologías de forma general para explicar a qué nivel "
-                    "trabajan, pero NUNCA señales cuál de las opciones es la correcta.\n"
-                    "- Máximo 2 líneas por pista.\n"
-                    "- Formato exacto: 3 viñetas con guion que empiecen por **Concepto:**, **Clave:** y **Método:**; "
-                    "sin introducción ni conclusión.\n\n"
-                    f"Pregunta:\n{texto_pregunta}"
-                )
-                job = Job("ia", subtipo="pista", p_id=p_id)
-                st.session_state[f"job_ia_{p_id}"] = job
-                _cl = get_client_explicaciones()
-                get_executor_test().submit(trabajo_ia_test, job, prompt, _tk(_cl, TOKENS_PISTA, 450), _cl)
-                st.rerun()
-
     with col_resolver:
         if st.button("✅ Resolver", key=f"resolver_{p_id}", use_container_width=True, disabled=job_ia is not None):
             cacheada = cargar_explicacion(p_id)
@@ -2970,8 +3328,7 @@ def zona_test():
                 )
                 job = Job("ia", subtipo="resolver", p_id=p_id)
                 st.session_state[f"job_ia_{p_id}"] = job
-                _cl = get_client_explicaciones()
-                get_executor_test().submit(trabajo_ia_test, job, prompt, _tk(_cl, TOKENS_RESOLVER, 420), _cl, p_id)
+                get_executor_test().submit(trabajo_ia_test, job, prompt, TOKENS_RESOLVER, get_client(), p_id)
                 st.rerun()
 
     job_ia = job_activo(f"job_ia_{p_id}")
@@ -3210,7 +3567,7 @@ def finalizar_examen(t_id, examen):
     if nota < len(preguntas):
         job = Job("corr", tema_id=t_id)
         st.session_state[f"job_corr_{t_id}"] = job
-        get_executor_tutor().submit(trabajo_corregir_examen, job, t_id, examen, get_client_explicaciones())
+        get_executor_tutor().submit(trabajo_corregir_examen, job, t_id, examen, get_client())
 
 
 def _num_bloque(nombre):
@@ -3676,7 +4033,7 @@ def zona_subir_examenes():
     with db(DB_TESTS) as conn:
         n_pregs, max_id = conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM preguntas").fetchone()
     if n_pregs:
-        n_rep = contar_repetidas_guardadas(n_pregs, max_id)
+        n_rep = contar_repetidas_guardadas(n_pregs, max_id, USUARIO)
         if n_rep:
             st.caption(f"ℹ️ {n_rep} pregunta(s) repetida(s) entre exámenes (no saldrán repetidas en el test).")
     st.subheader("Exámenes guardados en el sistema")

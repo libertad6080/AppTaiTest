@@ -1365,6 +1365,11 @@ _HTML_COMP_APUNTE = r'''<!DOCTYPE html>
   .cod .linea { padding: 0 2px; border-radius: 3px; }
   .cod .linea:hover { background: rgba(128,128,128,.18); }
   td.celdacod { background: rgba(128,128,128,.14); font-family: "Source Code Pro", Menlo, Consolas, monospace; font-size: 14px; }
+  .azul { background: #1d4ed8; color: #fff; border-radius: 8px; padding: 10px 14px; margin: 4px 0; }
+  .azul .linea { padding: 0 2px; border-radius: 3px; }
+  .azul .linea:hover { background: rgba(255,255,255,.18); }
+  td.celdaz { background: #1d4ed8; color: #fff; }
+  td.celdaz:hover { background: #1e40af; }
   #menu { position: fixed; display: none; z-index: 10; min-width: 230px; padding: 4px; border-radius: 8px;
           background: #fff; border: 1px solid rgba(128,128,128,.45); box-shadow: 0 4px 14px rgba(0,0,0,.25); }
   #menu button { display: block; width: 100%; text-align: left; border: 0; background: transparent; color: #31333F;
@@ -1384,6 +1389,8 @@ _HTML_COMP_APUNTE = r'''<!DOCTYPE html>
   const fmt = (t) => esc(t).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
   const esCod = (t) => /^`[^`]+`$/.test(t.trim());                    // línea en cursiva: `texto`
   const quitaCod = (t) => { const m = t.match(/^(\s*)`([^`]+)`\s*$/); return m ? m[1] + m[2] : t; };
+  const esAz = (t) => /^==[^=](.*[^=])?==$/.test(t.trim());           // línea blanca sobre azul: ==texto==
+  const quitaAz = (t) => { const m = t.match(/^(\s*)==([^=](?:.*[^=])?)==\s*$/); return m ? m[1] + m[2] : t; };
 
   function posDosPuntos(t) {
     for (let i = 0; i < t.length; i++) {
@@ -1401,16 +1408,20 @@ _HTML_COMP_APUNTE = r'''<!DOCTYPE html>
       res.push(["quitar", "Quitar negrita de las " + n + " líneas"]);
       res.push(["cursiva", "Cursiva en las " + n + " líneas seleccionadas"]);
       res.push(["quitar_cursiva", "Quitar cursiva de las " + n + " líneas"]);
+      res.push(["azul", "Blanco sobre azul en las " + n + " líneas"]);
+      res.push(["quitar_azul", "Quitar azul de las " + n + " líneas"]);
       return res;
     }
     if (!core) return res;
-    if (esCod(core)) { res.push(["quitar_cursiva", "Quitar cursiva"]); return res; }
+    if (esCod(core)) { res.push(["quitar_cursiva", "Quitar cursiva"]); res.push(["azul", "Texto blanco sobre fondo azul"]); return res; }
+    if (esAz(core)) { res.push(["quitar_azul", "Quitar azul"]); res.push(["cursiva", "Cursiva (fondo gris)"]); return res; }
     if (!(core.startsWith("**") && core.endsWith("**") && core.indexOf("**", 2) === core.length - 2))
       res.push(["linea", "Negrita en toda la línea"]);
     const i = posDosPuntos(core);
     if (i > 0 && !/^\*\*[^*]*:\*\*/.test(core)) res.push(["antes", "Negrita solo antes de «:»"]);
     if (raw.indexOf("**") >= 0) res.push(["quitar", "Quitar negrita"]);
     res.push(["cursiva", "Cursiva (fondo gris)"]);
+    res.push(["azul", "Texto blanco sobre fondo azul"]);
     return res;
   }
 
@@ -1503,6 +1514,7 @@ _HTML_COMP_APUNTE = r'''<!DOCTYPE html>
           const span = nSpan > 1 ? ` colspan="${nSpan}"` : "";
           const k = j + nSpan - 1;   // última columna que cubre la celda
           const tir = k < maxCols - 1 ? `<div class="rs" data-k="${k}" title="Arrastra para cambiar el ancho (doble clic: ajuste automático)"></div>` : "";
+          if (esAz(c)) return `<td class="celdaz"${span} data-l="${i}" data-c="${j}">${esc(quitaAz(c))}${tir}</td>`;
           return esCod(c)
             ? `<td class="celdacod"${span} data-l="${i}" data-c="${j}">${esc(quitaCod(c))}${tir}</td>`
             : `<td${span} data-l="${i}" data-c="${j}">${fmt(c) || "&nbsp;"}${tir}</td>`;
@@ -1510,10 +1522,16 @@ _HTML_COMP_APUNTE = r'''<!DOCTYPE html>
       });
       h += "</table>";
     } else {
-      let grupo = [];  // líneas en cursiva consecutivas: forman un único bloque gris
-      const volcar = () => { if (grupo.length) { h += '<div class="cod">' + grupo.join("") + "</div>"; grupo = []; } };
+      let grupo = [], tipo = null;  // líneas en cursiva (bloque gris) o en azul consecutivas: forman un único bloque
+      const volcar = () => { if (grupo.length) { h += '<div class="' + (tipo === "az" ? "azul" : "cod") + '">' + grupo.join("") + "</div>"; grupo = []; } tipo = null; };
       lineas.forEach((l, i) => {
-        if (esCod(l)) { grupo.push(`<div class="linea" data-l="${i}" data-c="0">${esc(quitaCod(l))}</div>`); return; }
+        const t = esCod(l) ? "cod" : (esAz(l) ? "az" : null);
+        if (t) {
+          if (tipo !== t) volcar();
+          tipo = t;
+          grupo.push(`<div class="linea" data-l="${i}" data-c="0">${esc(t === "cod" ? quitaCod(l) : quitaAz(l))}</div>`);
+          return;
+        }
         volcar();
         h += `<div class="linea" data-l="${i}" data-c="0">${fmt(l) || "&nbsp;"}</div>`;
       });
@@ -1612,6 +1630,7 @@ def _pos_dos_puntos(txt: str):
 
 
 _RE_CURSIVA = re.compile(r"^`[^`]+`$")
+_RE_AZUL = re.compile(r"^==[^=](.*[^=])?==$")
 
 
 def _es_cursiva(txt: str) -> bool:
@@ -1619,11 +1638,32 @@ def _es_cursiva(txt: str) -> bool:
     return bool(_RE_CURSIVA.match((txt or "").strip()))
 
 
+def _es_azul(txt: str) -> bool:
+    """Una línea en blanco sobre azul se guarda envuelta en ==dobles igual== (se ve como un bloque azul)."""
+    return bool(_RE_AZUL.match((txt or "").strip()))
+
+
+def _azul_celda(txt: str, modo: str) -> str:
+    m = re.match(r"^(\s*)(.*?)(\s*)$", txt, flags=re.DOTALL)
+    ini, nucleo, fin = m.groups()
+    if modo == "quitar_azul":
+        return f"{ini}{nucleo[2:-2] if _es_azul(nucleo) else nucleo}{fin}"
+    if not nucleo or _es_azul(nucleo):
+        return txt
+    if _es_cursiva(nucleo):  # el azul y la cursiva no se mezclan: el azul sustituye a la cursiva
+        nucleo = nucleo[1:-1]
+    limpio = nucleo.replace("**", "").replace("`", "").strip()
+    envuelto = f"=={limpio}=="
+    return f"{ini}{envuelto}{fin}" if _es_azul(envuelto) else txt
+
+
 def _cursiva_celda(txt: str, modo: str) -> str:
     m = re.match(r"^(\s*)(.*?)(\s*)$", txt, flags=re.DOTALL)
     ini, nucleo, fin = m.groups()
     if modo == "quitar_cursiva":
         return f"{ini}{nucleo[1:-1] if _es_cursiva(nucleo) else nucleo}{fin}"
+    if _es_azul(nucleo):  # la cursiva sustituye al azul
+        nucleo = nucleo[2:-2]
     if not nucleo or _es_cursiva(nucleo):
         return txt
     limpio = nucleo.replace("**", "").replace("`", "")
@@ -1633,6 +1673,8 @@ def _cursiva_celda(txt: str, modo: str) -> str:
 def _negrita_celda(txt: str, modo: str) -> str:
     if modo in ("cursiva", "quitar_cursiva"):
         return _cursiva_celda(txt, modo)
+    if modo in ("azul", "quitar_azul"):
+        return _azul_celda(txt, modo)
     if modo == "quitar":
         return txt.replace("**", "")
     m = re.match(r"^(\s*)(.*?)(\s*)$", txt, flags=re.DOTALL)
@@ -1654,7 +1696,7 @@ def _cambiar_columnas_fila(fila: str, modo: str) -> str:
     fila_col: añade una celda vacía al final de la fila."""
     if modo == "fila_col":
         return fila + "\t"
-    partes, hay_cursiva = [], False
+    partes, hay_cursiva, hay_azul = [], False, False
     for c in fila.split("\t"):
         c = c.strip()
         if not c:
@@ -1662,10 +1704,16 @@ def _cambiar_columnas_fila(fila: str, modo: str) -> str:
         if _es_cursiva(c):
             hay_cursiva = True
             c = c[1:-1]
+        elif _es_azul(c):
+            hay_azul = True
+            c = c[2:-2]
         partes.append(c)
     unido = " ".join(partes)
     if hay_cursiva and unido.strip():
         return f"`{unido.replace('`', '')}`"
+    if hay_azul and unido.strip():
+        envuelto = f"=={unido}=="
+        return envuelto if _es_azul(envuelto) else unido
     return unido
 
 
@@ -1677,10 +1725,10 @@ def _aplicar_negrita(cont: str, linea: int, celda: int, modo: str, hasta=None) -
         lineas[linea] = _cambiar_columnas_fila(lineas[linea], modo)
         return "\n".join(lineas)
     if hasta is not None:  # varias líneas seleccionadas: el formato se aplica a todas
-        es_cursiva_modo = modo in ("cursiva", "quitar_cursiva")
+        es_cursiva_modo = modo in ("cursiva", "quitar_cursiva", "azul", "quitar_azul")
         for i in range(linea, min(max(hasta, linea), len(lineas) - 1) + 1):
-            if not es_cursiva_modo and _es_cursiva(lineas[i]):
-                continue  # las líneas en cursiva no llevan negrita
+            if not es_cursiva_modo and (_es_cursiva(lineas[i]) or _es_azul(lineas[i])):
+                continue  # las líneas en cursiva o en azul no llevan negrita
             lineas[i] = _negrita_celda(lineas[i], modo)
         return "\n".join(lineas)
     celdas = lineas[linea].split("\t")
@@ -1722,9 +1770,9 @@ def mostrar_apunte_negrita(bid, cont, clave):
 
 
 AYUDA_NEGRITA = (
-    "💡 Botón derecho sobre una línea del apunte: negrita (toda la línea o lo que va antes de «:») o cursiva con fondo gris. "
+    "💡 Botón derecho sobre una línea del apunte: negrita (toda la línea o lo que va antes de «:»), cursiva con fondo gris o texto blanco sobre fondo azul. "
     "En las tablas también puedes quitar o añadir columnas solo en la fila donde haces clic. "
-    "Si seleccionas varias líneas con el ratón y haces clic derecho dentro de la selección, el formato se aplica a todas (la cursiva las junta en un solo bloque)."
+    "Si seleccionas varias líneas con el ratón y haces clic derecho dentro de la selección, el formato se aplica a todas (la cursiva y el azul las juntan en un solo bloque)."
 )
 
 
@@ -1732,6 +1780,54 @@ def mostrar_bloque(bid, etq, cont, prefijo, nivel="###"):
     """Cada apunte va en su propio cajetín (con borde), con el título en negrita y sin línea final."""
     with st.container(border=True):
         _contenido_bloque(bid, etq, cont, prefijo)
+
+
+def _md_con_tablas(txt: str) -> str:
+    """Apunte con bloques ``` que además lleva tabuladores: las líneas con tabuladores (fuera de los
+    bloques de código) se convierten en tabla Markdown; dentro del código los tabuladores pasan a espacios."""
+    lineas = (txt or "").replace("\r\n", "\n").split("\n")
+    salida, tabla, dentro = [], [], False
+
+    def volcar_tabla():
+        if not tabla:
+            return
+        filas = [[c.strip().replace("|", "\\|") for c in f.split("\t")] for f in tabla]
+        n = max(len(f) for f in filas)
+        filas = [f + [""] * (n - len(f)) for f in filas]
+        if salida and salida[-1].strip():
+            salida.append("")
+        salida.append("| " + " | ".join(filas[0]) + " |")
+        salida.append("|" + "---|" * n)
+        salida.extend("| " + " | ".join(f) + " |" for f in filas[1:])
+        salida.append("")
+        tabla.clear()
+
+    for l in lineas:
+        if l.strip().startswith("```"):
+            volcar_tabla()
+            dentro = not dentro
+            salida.append(l)
+        elif dentro:
+            salida.append(l.replace("\t", "    "))
+        elif "\t" in l and l.strip():
+            tabla.append(l)
+        else:
+            volcar_tabla()
+            salida.append(l)
+    volcar_tabla()
+    # _con_saltos solo en los trozos que no son tabla (a una fila de tabla le estropearía el formato)
+    trozos, actual = [], []
+    for l in salida:
+        if l.startswith("|"):
+            if actual:
+                trozos.append(_con_saltos("\n".join(actual)))
+                actual = []
+            trozos.append(l)
+        else:
+            actual.append(l)
+    if actual:
+        trozos.append(_con_saltos("\n".join(actual)))
+    return "\n".join(trozos)
 
 
 def _contenido_bloque(bid, etq, cont, prefijo):
@@ -1762,7 +1858,7 @@ def _contenido_bloque(bid, etq, cont, prefijo):
     cont = formatear_apunte(cont)
     if "```" in cont:
         # apunte con bloque de código (XML, SQL, etc.): se pinta como Markdown aunque lleve tabuladores
-        st.markdown(_con_saltos(cont.replace("\t", "    ")))
+        st.markdown(_md_con_tablas(cont))
     else:
         mostrar_apunte_negrita(bid, cont, f"{prefijo}_{bid}")
 

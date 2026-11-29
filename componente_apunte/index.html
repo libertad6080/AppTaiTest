@@ -17,6 +17,11 @@
   .cod .linea { padding: 0 2px; border-radius: 3px; }
   .cod .linea:hover { background: rgba(128,128,128,.18); }
   td.celdacod { background: rgba(128,128,128,.14); font-family: "Source Code Pro", Menlo, Consolas, monospace; font-size: 14px; }
+  .azul { background: #1d4ed8; color: #fff; border-radius: 8px; padding: 10px 14px; margin: 4px 0; }
+  .azul .linea { padding: 0 2px; border-radius: 3px; }
+  .azul .linea:hover { background: rgba(255,255,255,.18); }
+  td.celdaz { background: #1d4ed8; color: #fff; }
+  td.celdaz:hover { background: #1e40af; }
   #menu { position: fixed; display: none; z-index: 10; min-width: 230px; padding: 4px; border-radius: 8px;
           background: #fff; border: 1px solid rgba(128,128,128,.45); box-shadow: 0 4px 14px rgba(0,0,0,.25); }
   #menu button { display: block; width: 100%; text-align: left; border: 0; background: transparent; color: #31333F;
@@ -36,6 +41,8 @@
   const fmt = (t) => esc(t).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
   const esCod = (t) => /^`[^`]+`$/.test(t.trim());                    // línea en cursiva: `texto`
   const quitaCod = (t) => { const m = t.match(/^(\s*)`([^`]+)`\s*$/); return m ? m[1] + m[2] : t; };
+  const esAz = (t) => /^==[^=](.*[^=])?==$/.test(t.trim());           // línea blanca sobre azul: ==texto==
+  const quitaAz = (t) => { const m = t.match(/^(\s*)==([^=](?:.*[^=])?)==\s*$/); return m ? m[1] + m[2] : t; };
 
   function posDosPuntos(t) {
     for (let i = 0; i < t.length; i++) {
@@ -53,16 +60,20 @@
       res.push(["quitar", "Quitar negrita de las " + n + " líneas"]);
       res.push(["cursiva", "Cursiva en las " + n + " líneas seleccionadas"]);
       res.push(["quitar_cursiva", "Quitar cursiva de las " + n + " líneas"]);
+      res.push(["azul", "Blanco sobre azul en las " + n + " líneas"]);
+      res.push(["quitar_azul", "Quitar azul de las " + n + " líneas"]);
       return res;
     }
     if (!core) return res;
-    if (esCod(core)) { res.push(["quitar_cursiva", "Quitar cursiva"]); return res; }
+    if (esCod(core)) { res.push(["quitar_cursiva", "Quitar cursiva"]); res.push(["azul", "Texto blanco sobre fondo azul"]); return res; }
+    if (esAz(core)) { res.push(["quitar_azul", "Quitar azul"]); res.push(["cursiva", "Cursiva (fondo gris)"]); return res; }
     if (!(core.startsWith("**") && core.endsWith("**") && core.indexOf("**", 2) === core.length - 2))
       res.push(["linea", "Negrita en toda la línea"]);
     const i = posDosPuntos(core);
     if (i > 0 && !/^\*\*[^*]*:\*\*/.test(core)) res.push(["antes", "Negrita solo antes de «:»"]);
     if (raw.indexOf("**") >= 0) res.push(["quitar", "Quitar negrita"]);
     res.push(["cursiva", "Cursiva (fondo gris)"]);
+    res.push(["azul", "Texto blanco sobre fondo azul"]);
     return res;
   }
 
@@ -155,6 +166,7 @@
           const span = nSpan > 1 ? ` colspan="${nSpan}"` : "";
           const k = j + nSpan - 1;   // última columna que cubre la celda
           const tir = k < maxCols - 1 ? `<div class="rs" data-k="${k}" title="Arrastra para cambiar el ancho (doble clic: ajuste automático)"></div>` : "";
+          if (esAz(c)) return `<td class="celdaz"${span} data-l="${i}" data-c="${j}">${esc(quitaAz(c))}${tir}</td>`;
           return esCod(c)
             ? `<td class="celdacod"${span} data-l="${i}" data-c="${j}">${esc(quitaCod(c))}${tir}</td>`
             : `<td${span} data-l="${i}" data-c="${j}">${fmt(c) || "&nbsp;"}${tir}</td>`;
@@ -162,10 +174,16 @@
       });
       h += "</table>";
     } else {
-      let grupo = [];  // líneas en cursiva consecutivas: forman un único bloque gris
-      const volcar = () => { if (grupo.length) { h += '<div class="cod">' + grupo.join("") + "</div>"; grupo = []; } };
+      let grupo = [], tipo = null;  // líneas en cursiva (bloque gris) o en azul consecutivas: forman un único bloque
+      const volcar = () => { if (grupo.length) { h += '<div class="' + (tipo === "az" ? "azul" : "cod") + '">' + grupo.join("") + "</div>"; grupo = []; } tipo = null; };
       lineas.forEach((l, i) => {
-        if (esCod(l)) { grupo.push(`<div class="linea" data-l="${i}" data-c="0">${esc(quitaCod(l))}</div>`); return; }
+        const t = esCod(l) ? "cod" : (esAz(l) ? "az" : null);
+        if (t) {
+          if (tipo !== t) volcar();
+          tipo = t;
+          grupo.push(`<div class="linea" data-l="${i}" data-c="0">${esc(t === "cod" ? quitaCod(l) : quitaAz(l))}</div>`);
+          return;
+        }
         volcar();
         h += `<div class="linea" data-l="${i}" data-c="0">${fmt(l) || "&nbsp;"}</div>`;
       });
