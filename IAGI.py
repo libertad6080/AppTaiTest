@@ -77,7 +77,7 @@ st.markdown(
 #            trabaja solo con la suya: lo que cambie uno no afecta al otro.
 # En local (tu PC) no hay login: entras directamente como Mike.
 # ==========================================
-NOMBRES_DATOS = ("apuntes.db", "tests.db", "CursoIA.db", "Temario.db", "glosario.txt", "temario_tai.txt")
+NOMBRES_DATOS = ("apuntes.db", "tests.db", "CursoIA.db", "Temario.db", "HRVS.db", "glosario.txt", "temario_tai.txt")
 DIR_ANGEL = Path("usuarios") / "angel"
 _SAL = b"apuntes-tai-v1"
 # Claves guardadas como hash (no en claro). Para cambiarlas sin tocar el código, pon en Secrets:
@@ -478,6 +478,16 @@ def barra_usuario():
 # IA: Gemini a través de su endpoint compatible con OpenAI.
 # La clave se lee de .streamlit/secrets.toml  ->  GOOGLE_API_KEY = "..."
 MODELO_IA = "gemini-3.5-flash-lite"  # la capa gratuita da más cuota a los modelos lite (mira tus límites en Google AI Studio)
+# Modelos de respaldo: si el de arriba está saturado (503), sin cuota (429) o ya no existe (404), la app pasa al
+# siguiente de esta lista. Solo hay modelos con capa gratuita y vigentes en la API de Gemini (dic. 2026); los de
+# la familia 2.5 se están retirando y Gemini 4 Argon / 3.1 Pro son de pago, así que no están.
+MODELOS_IA_RESPALDO = ["gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]
+# True: tras esos modelos, la app prueba también TODOS los demás Gemini/Gemma de texto que tu clave tenga disponibles
+# (se consultan a la API). Los que no te dejen usar (de pago, sin acceso, sin cuota) se saltan solos.
+# OJO: si tu proyecto de Google tiene facturación activada, los modelos de pago SÍ se cobrarían. Pon False para evitarlo.
+USAR_TODOS_LOS_MODELOS = True
+_MODELOS_EXCLUIDOS = ("embedding", "tts", "image", "live", "audio", "transcribe", "translate", "veo", "imagen",
+                      "robotics", "computer-use", "aqa", "learnlm", "vision", "preview-tts")
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 GEMINI_REASONING = "minimal"  # poco razonamiento = respuestas rápidas y baratas. Pon None para el valor por defecto del modelo.
 GEMINI_REINTENTOS_429 = 3     # reintentos si Google responde "demasiadas peticiones" (límite de la capa gratuita)
@@ -856,26 +866,125 @@ def get_executor_test():
     return ThreadPoolExecutor(max_workers=1)
 
 
+@st.cache_resource
+def _estado_modelos():
+    """Modelos descartados temporalmente (hasta cuándo). Compartido entre hilos y recargas."""
+    return {"lock": threading.Lock(), "hasta": {}}
+
+
+def _marcar_modelo(modelo: str, segundos: float):
+    est = _estado_modelos()
+    with est["lock"]:
+        est["hasta"][modelo] = time.monotonic() + segundos
+
+
+def _modelos_descubiertos(client):
+    """Todos los Gemini/Gemma de texto que la API ofrece a esta clave (se consulta una vez)."""
+    est = _estado_modelos()
+    with est["lock"]:
+        if "descubiertos" in est:
+            return est["descubiertos"]
+    ids = []
+    try:
+        for m in client.models.list():
+            n = str(getattr(m, "id", "")).split("/")[-1]
+            if n.startswith(("gemini-", "gemma-")) and not any(x in n for x in _MODELOS_EXCLUIDOS):
+                ids.append(n)
+    except Exception:
+        return []  # no se guarda el fallo: se volverá a consultar en la próxima llamada
+    ids = sorted(set(ids), reverse=True)  # las versiones más nuevas primero
+    ids.sort(key=lambda n: (not n.startswith("gemini-"), "pro" in n))  # Gemini antes que Gemma, los "pro" al final
+    with est["lock"]:
+        est["descubiertos"] = ids
+    return ids
+
+
+def _lista_modelos(preferido=None, client=None):
+    base = []
+    for m in [preferido or MODELO_IA, MODELO_IA] + list(MODELOS_IA_RESPALDO):
+        if m and m not in base:
+            base.append(m)
+    todos = list(base)
+    if USAR_TODOS_LOS_MODELOS and client is not None:
+        todos += [m for m in _modelos_descubiertos(client) if m not in base]
+    return base, todos
+
+
+def _candidatos_modelo(preferido=None, client=None):
+    """Modelo principal + respaldos + (opcional) todos los demás, sin los que están en pausa."""
+    est = _estado_modelos()
+    _, todos = _lista_modelos(preferido, client)
+    ahora = time.monotonic()
+    with est["lock"]:
+        libres = [m for m in todos if est["hasta"].get(m, 0) <= ahora]
+    return libres or todos
+
+
+def _es_saturado(e) -> bool:
+    """El modelo está sobrecargado o no responde (503 y similares)."""
+    msg = str(e).lower()
+    estado = getattr(e, "status_code", None)
+    return estado in (500, 502, 503, 504) or any(
+        k in msg for k in ("503", "overloaded", "unavailable", "high demand", "timed out", "timeout"))
+
+
+def _es_modelo_inexistente(e) -> bool:
+    msg = str(e).lower()
+    return getattr(e, "status_code", None) == 404 or "is not found" in msg or "not supported for" in msg
+
+
 def _crear_completion(client, **kwargs):
-    """chat.completions.create con reasoning_effort y reintentos ante límite de peticiones (429)."""
+    """chat.completions.create con reasoning_effort, reintentos ante 429 y cambio automático de modelo
+    (MODELO_IA y luego MODELOS_IA_RESPALDO) cuando uno está saturado, sin cuota o no existe."""
     kwargs["max_tokens"] = max(int(kwargs.get("max_tokens", 64)), 64)  # el razonamiento también cuenta como tokens
-    usar_reasoning = bool(GEMINI_REASONING)
+    preferido = kwargs.pop("model", None)
     limitador = getattr(client, "_limitador", None)
-    for intento in range(GEMINI_REINTENTOS_429 + 1):
-        extra = {"reasoning_effort": GEMINI_REASONING} if usar_reasoning else {}
-        if limitador is not None:
-            limitador.esperar()
-        try:
-            return client.chat.completions.create(**kwargs, **extra)
-        except Exception as e:
-            msg = str(e).lower()
-            if usar_reasoning and ("reasoning" in msg or "thinking" in msg) and not _es_429(e):
-                usar_reasoning = False  # el modelo no admite ese nivel: reintenta sin él
-                continue
-            if _es_429(e) and not _cuota_irrecuperable(e) and intento < GEMINI_REINTENTOS_429:
-                time.sleep(_segundos_reintento(e, 8 * (intento + 1)))
-                continue
-            raise
+    base, _ = _lista_modelos(preferido, client)
+    candidatos = _candidatos_modelo(preferido, client)
+    ultimo_error = None
+    for pos, modelo in enumerate(candidatos):
+        es_ultimo = pos == len(candidatos) - 1
+        usar_reasoning = bool(GEMINI_REASONING)
+        intento = 0
+        while True:
+            extra = {"reasoning_effort": GEMINI_REASONING} if usar_reasoning else {}
+            if limitador is not None:
+                limitador.esperar()
+            try:
+                return client.chat.completions.create(model=modelo, **kwargs, **extra)
+            except Exception as e:
+                ultimo_error = e
+                msg = str(e).lower()
+                if usar_reasoning and ("reasoning" in msg or "thinking" in msg) and not _es_429(e):
+                    usar_reasoning = False  # el modelo no admite ese nivel: reintenta sin él
+                    continue
+                if _es_429(e):
+                    if _cuota_irrecuperable(e):
+                        _marcar_modelo(modelo, 3600)  # cuota diaria: no lo vuelve a intentar en una hora
+                        break
+                    if not es_ultimo:
+                        _marcar_modelo(modelo, _segundos_reintento(e, 60))
+                        break  # hay otro modelo: cambia en vez de esperar
+                    if intento < GEMINI_REINTENTOS_429:
+                        time.sleep(_segundos_reintento(e, 8 * (intento + 1)))
+                        intento += 1
+                        continue
+                    raise
+                if _es_saturado(e):
+                    if es_ultimo and intento < 1:
+                        time.sleep(3)
+                        intento += 1
+                        continue
+                    _marcar_modelo(modelo, 60)  # saturado: prueba con el siguiente y vuelve a este en un minuto
+                    break
+                if _es_modelo_inexistente(e):
+                    _marcar_modelo(modelo, 86400)
+                    break
+                if modelo not in base:
+                    _marcar_modelo(modelo, 3600)  # modelo extra que no sirve para chat o no te deja usarlo: se salta
+                    break
+                raise  # error de otro tipo (petición mal formada, clave, etc.): cambiar de modelo no ayuda
+    raise ultimo_error
 
 
 if not _obtener_api_key():
@@ -2746,12 +2855,14 @@ def formulario_nuevo_apunte(clave: str, titulo_inicial: str = ""):
         rerun_local()
 
 
-tab_hacer_test, tab_estudia, tab_apuntes, tab_agregar_test, tab_temario = st.tabs([
+tab_hacer_test, tab_estudia, tab_apuntes, tab_agregar_test, tab_temario, tab_organizador, tab_hrvs = st.tabs([
     "🎯 Hacer Test Global",
     "🧠 Estudia con la IA",
     "🔍 Apuntes y Tablas",
     "➕ Subir y Gestionar Exámenes",
     "📋 Temario TAI",
+    "🗂️ Organizador",
+    "📖 HRVS",
 ])
 
 
@@ -3404,6 +3515,7 @@ def zona_test():
                     if st.button(f"🔍 {palabra.upper()}", key=f"glos_{p_id}_{i}", use_container_width=True):
                         st.session_state[f"inline_f1_{p_id}"] = palabra
                         st.session_state[f"inline_f2_{p_id}"] = ""
+                        st.session_state[f"inline_union_{p_id}"] = palabra  # pide título (campo 1) + contenido (campo 2)
                         rerun_local()
                 with c_x:
                     with st.popover("✖", help=f"Quitar «{palabra.upper()}» del glosario", use_container_width=True):
@@ -3440,6 +3552,14 @@ def zona_test():
 
     if busq1 or busq2:
         encontrados = buscar_apuntes(busq1, busq2)
+        # Al pinchar un término del glosario se muestran los apuntes cuyo TÍTULO coincide (campo 1)
+        # y, además, los que lo mencionan en el CONTENIDO (campo 2). Si luego tocas los campos, vuelve al modo normal.
+        if busq1 and not busq2 and busq1 == st.session_state.get(f"inline_union_{p_id}", ""):
+            ya = {r[0] for r in encontrados}
+            por_contenido = [r for r in buscar_apuntes("", busq1) if r[0] not in ya]
+            if por_contenido:
+                st.caption(f"{len(encontrados)} por título · {len(por_contenido)} por contenido")
+            encontrados = encontrados + por_contenido
         if not encontrados:
             st.warning("No se encontraron apuntes.")
         else:
@@ -4164,6 +4284,7 @@ def _indice_legado():
 def recargar_temario(texto: str) -> dict:
     """Compara el txt con Temario.db, clasifica cada tema y sincroniza con CursoIA.db."""
     validos, erroneos = parsear_temario_txt(texto)
+    _guardar_bloques(texto)
     legado = _indice_legado()
 
     with db(DB_TEMARIO) as conn:
@@ -4324,6 +4445,85 @@ def corregir_tema_erroneo(tid: int, linea_nueva: str):
 # --- TEMARIO LOGIC END ---
 
 
+def _asegurar_tabla_bloques():
+    with db(DB_TEMARIO) as conn:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS temario_bloques (
+                   nombre TEXT PRIMARY KEY,
+                   orden INTEGER DEFAULT 0
+               )"""
+        )
+
+
+def bloques_del_txt(texto: str) -> list:
+    """Nombres de todos los [BLOQUE ...] del txt, también los que no tienen grupos todavía."""
+    salida = []
+    for linea in texto.splitlines():
+        s = linea.strip()
+        if s.startswith("[") and "]" in s:
+            nombre = s.replace("[", "").replace("]", "").strip()
+            if nombre and nombre not in salida:
+                salida.append(nombre)
+    return salida
+
+
+def _guardar_bloques(texto: str):
+    bloques = bloques_del_txt(texto)
+    if not bloques:
+        return
+    _asegurar_tabla_bloques()
+    with db(DB_TEMARIO) as conn:
+        conn.execute("DELETE FROM temario_bloques")
+        conn.executemany("INSERT INTO temario_bloques (nombre, orden) VALUES (?, ?)", [(b, i) for i, b in enumerate(bloques)])
+
+
+def _estructura_temario() -> dict:
+    """{bloque: [grupos]} tal como están en el temario (sin temas erróneos ni huérfanos), en su orden.
+    Incluye los bloques vacíos del último txt cargado."""
+    _asegurar_tabla_bloques()
+    with db(DB_TEMARIO) as conn:
+        bloques = [r[0] for r in conn.execute("SELECT nombre FROM temario_bloques ORDER BY orden").fetchall()]
+        filas = conn.execute(
+            """SELECT bloque, grupo FROM temario
+               WHERE situacion NOT IN ('Erróneo', 'Huérfano') AND bloque<>'' ORDER BY orden, id"""
+        ).fetchall()
+    est = {b: [] for b in bloques}
+    for b, g in filas:
+        grupos = est.setdefault(b, [])
+        if g and g not in grupos:
+            grupos.append(g)
+    return est
+
+
+def texto_temario_txt() -> str:
+    """Temario.db -> texto con el formato de temario_tai.txt (para descargarlo y seguir editándolo a mano)."""
+    est = _estructura_temario()
+    with db(DB_TEMARIO) as conn:
+        filas = conn.execute(
+            """SELECT bloque, grupo, titulo, descripcion, linea_original FROM temario
+               WHERE situacion<>'Huérfano' ORDER BY orden, id"""
+        ).fetchall()
+    por = {}
+    for b, g, t, d, lo in filas:
+        por.setdefault(b, {}).setdefault(g, []).append((t, d, lo))
+    bloques = list(est) + [b for b in por if b not in est]
+    salida = []
+    for b in bloques:
+        salida.append(f"[{b}]")
+        for g, temas in por.get(b, {}).items():
+            salida.append(f"- {g}")
+            for t, d, lo in temas:
+                salida.append(f"   Tema {t}: {d}" if t else f"   Tema {lo}")
+        salida.append("")
+    return "\n".join(salida)
+
+
+def aceptar_todo_lo_nuevo() -> int:
+    """Los temas marcados como «Nuevo» pasan a «Sin cambio». Devuelve cuántos eran."""
+    with db(DB_TEMARIO) as conn:
+        return conn.execute("UPDATE temario SET situacion='Sin cambio' WHERE situacion='Nuevo'").rowcount
+
+
 def _on_cambio_estado(tid: int, key: str):
     cambiar_estado_tema(tid, st.session_state.get(key, "Mejorar"))
 
@@ -4381,6 +4581,10 @@ def zona_temario():
         "Al recargar un txt nuevo se detectan cambios sin perder lo aprobado."
     )
 
+    st.download_button(
+        "⬇️ Descargar temario_tai.txt", data=texto_temario_txt().encode("utf-8"), file_name="temario_tai.txt",
+        mime="text/plain", key="dl_temario_txt", help="El temario actual (con lo que haya añadido la IA) para seguir editándolo a mano.",
+    )
     c1, c2 = st.columns([4, 1])
     with c1:
         archivo = st.file_uploader("Selecciona temario_tai.txt", type=["txt"], key="temario_uploader")
@@ -4419,6 +4623,12 @@ def zona_temario():
             continue
         abierto = situacion in ("Erróneo", "Nuevo", "Actualizado")
         with st.expander(f"{ICONOS_SITUACION[situacion]} {situacion} ({len(items)})", expanded=abierto):
+            if situacion == "Nuevo":
+                if st.button("✅ Aceptar todo lo nuevo", key="btn_aceptar_nuevos",
+                             help="Pasa todos los temas de «Nuevo» a «Sin cambio» (conservan su estado y puntuación)."):
+                    n_ok = aceptar_todo_lo_nuevo()
+                    st.toast(f"{n_ok} tema(s) aceptado(s).")
+                    rerun_local()
             arbol = {}
             for f in items:
                 arbol.setdefault(f[1], {}).setdefault(f[2], []).append(f)
@@ -4433,3 +4643,883 @@ def zona_temario():
 
 with tab_temario:
     zona_temario()
+
+
+# ==========================================
+# PESTAÑA ORGANIZADOR: apuntes jerarquizados por Bloque > Grupo del temario
+# ==========================================
+LOTE_ORGANIZADOR = 25  # apuntes que se mandan a la IA en cada petición
+
+
+def _crear_tabla_organizacion():
+    with db(DB_APUNTES) as conn:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS organizacion (
+                   apunte_id INTEGER PRIMARY KEY,
+                   bloque TEXT DEFAULT '',
+                   grupo TEXT DEFAULT ''
+               )"""
+        )
+
+
+def _catalogo_organizador(est: dict) -> str:
+    lineas = []
+    for i, (b, grupos) in enumerate(est.items(), 1):
+        lineas.append(f"{i} = {b}" + ("" if grupos else "   (este bloque no tiene grupos: usa solo este código)"))
+        for j, g in enumerate(grupos, 1):
+            lineas.append(f"   {i}.{j} = {g}")
+    return "\n".join(lineas)
+
+
+def _prompt_organizador(est: dict, lote) -> str:
+    apuntes = []
+    for bid, etq, cont in lote:
+        resumen = " ".join((cont or "").split())[:300]
+        apuntes.append(f"[{bid}] {(etq or '').strip()} :: {resumen}")
+    return (
+        "Eres un organizador de apuntes de estudio de unas oposiciones de informática (TAI). "
+        "Clasifica cada apunte en el bloque y el grupo del temario donde mejor encaje.\n\n"
+        "TEMARIO (códigos):\n" + _catalogo_organizador(est) + "\n\n"
+        "REGLAS:\n"
+        "- Responde SOLO con un objeto JSON {\"id_del_apunte\": \"código\"}, sin texto ni ``` alrededor.\n"
+        "- Si el apunte encaja en un grupo, usa el código del grupo (por ejemplo \"4.2\").\n"
+        "- Si encaja en un bloque pero ese bloque no tiene grupos, o ningún grupo le va bien, usa el código del bloque (por ejemplo \"1\").\n"
+        "- Si no encaja en ningún bloque, usa \"0\".\n"
+        "- Incluye TODOS los apuntes de la lista y no inventes códigos que no existan.\n\n"
+        "APUNTES ([id] título :: comienzo del contenido):\n" + "\n".join(apuntes)
+    )
+
+
+def _parsear_json_objeto(texto: str) -> dict:
+    m = re.search(r"\{.*\}", texto or "", flags=re.S)
+    if not m:
+        return {}
+    try:
+        datos = json.loads(m.group(0))
+    except Exception:
+        return {}
+    return datos if isinstance(datos, dict) else {}
+
+
+def _resolver_codigo(codigo, est: dict):
+    """'4.2' -> (bloque 4, su grupo 2); '1' -> (bloque 1, ''); '0' o inválido -> ('', '')."""
+    m = re.fullmatch(r"\s*(\d+)(?:\.(\d+))?\s*", str(codigo))
+    if not m:
+        return "", ""
+    bloques = list(est)
+    i = int(m.group(1))
+    if not 1 <= i <= len(bloques):
+        return "", ""
+    b = bloques[i - 1]
+    if m.group(2):
+        j = int(m.group(2))
+        if 1 <= j <= len(est[b]):
+            return b, est[b][j - 1]
+    return b, ""
+
+
+def reorganizar_apuntes(progreso):
+    """Vuelve a clasificar TODOS los apuntes con la IA. Devuelve (clasificados, errores).
+    Si falla una petición, esos apuntes conservan su clasificación anterior."""
+    est = _estructura_temario()
+    with db(DB_APUNTES) as conn:
+        filas = conn.execute("SELECT id, titulo_etiquetas, contenido_bloque FROM bloques ORDER BY id").fetchall()
+    errores, nuevos = [], {}
+    for k in range(0, len(filas), LOTE_ORGANIZADOR):
+        lote = filas[k:k + LOTE_ORGANIZADOR]
+        progreso.progress(k / max(len(filas), 1), text=f"Organizando apuntes {k + 1}–{k + len(lote)} de {len(filas)}…")
+        texto, error = llamar_ia_con_reintentos(_prompt_organizador(est, lote), max_tokens=1500, max_reintentos=2)
+        if error or not texto:
+            errores.append(error or "La IA no devolvió nada.")
+            continue
+        datos = _parsear_json_objeto(texto)
+        if not datos:
+            errores.append("La IA no devolvió un JSON válido para un lote.")
+            continue
+        for bid, _, _ in lote:
+            nuevos[bid] = _resolver_codigo(datos.get(str(bid), "0"), est)
+    progreso.progress(1.0, text="Guardando…")
+    with db(DB_APUNTES) as conn:
+        conn.executemany(
+            "INSERT OR REPLACE INTO organizacion (apunte_id, bloque, grupo) VALUES (?, ?, ?)",
+            [(bid, b, g) for bid, (b, g) in nuevos.items()],
+        )
+        conn.execute("DELETE FROM organizacion WHERE apunte_id NOT IN (SELECT id FROM bloques)")
+    return len(nuevos), errores
+
+
+def _normalizar_grupo(grupo: str, existentes: list) -> str:
+    """Devuelve el grupo ya existente si es el mismo (sin distinguir mayúsculas) o «Grupo X» nuevo."""
+    quitar = lambda x: re.sub(r"^\s*-?\s*grupo\s+", "", x or "", flags=re.IGNORECASE).strip()
+    g = quitar(grupo) or "Otros"
+    for ex in existentes:
+        if _clave(quitar(ex)) == _clave(g):
+            return ex
+    return f"Grupo {g}"
+
+
+def _anadir_tema_temario(bloque: str, grupo: str, titulo: str, descripcion: str) -> str:
+    """Crea el tema (y el grupo si no existe) en Temario.db como «Nuevo». Devuelve el nombre final del grupo."""
+    grupo = _normalizar_grupo(grupo, _estructura_temario().get(bloque, []))
+    titulo = " ".join((titulo or "").replace(":", " -").split())
+    descripcion = " ".join((descripcion or "").split())
+    with db(DB_TEMARIO) as conn:
+        existentes = conn.execute(
+            "SELECT titulo FROM temario WHERE bloque=? AND grupo=?", (bloque, grupo)
+        ).fetchall()
+        if titulo and not any(_clave(e[0]) == _clave(titulo) for e in existentes):
+            orden = (conn.execute("SELECT COALESCE(MAX(orden), 0) FROM temario").fetchone()[0] or 0) + 1
+            conn.execute(
+                """INSERT INTO temario (bloque, grupo, titulo, descripcion, estado, aciertos, situacion, orden)
+                   VALUES (?, ?, ?, ?, 'Mejorar', 0, 'Nuevo', ?)""",
+                (bloque, grupo, titulo, descripcion, orden),
+            )
+    return grupo
+
+
+def _catalogo_nombres(est: dict) -> str:
+    lineas = []
+    for b, grupos in est.items():
+        lineas.append(f"- {b}")
+        for g in grupos:
+            lineas.append(f"      · {g}")
+    return "\n".join(lineas)
+
+
+def _prompt_temario_nuevo(est: dict, lote) -> str:
+    apuntes = []
+    for bid, etq, cont in lote:
+        resumen = " ".join((cont or "").split())[:400]
+        apuntes.append(f"[{bid}] {(etq or '').strip()} :: {resumen}")
+    ejemplo = next(iter(est))
+    return (
+        "Eres un organizador de apuntes de unas oposiciones de informática (TAI). Estos apuntes NO encajan en "
+        "ningún grupo del temario actual. Para cada uno:\n"
+        "1) elige el BLOQUE más cercano de la lista (obligatorio; si ninguno encaja del todo, el que más se acerque; "
+        "los bloques no se pueden crear);\n"
+        "2) elige el GRUPO dentro de ese bloque: reutiliza uno existente si encaja, y si no, propón uno nuevo "
+        "(nombre corto, por ejemplo \"Cloud\");\n"
+        "3) propón un TEMA (título corto, sin dos puntos) y una DESCRIPCIÓN con los conceptos clave separados por "
+        "comas, como en el temario.\n"
+        "Varios apuntes del mismo asunto deben compartir grupo y tema.\n\n"
+        "BLOQUES DEL TEMARIO (con sus grupos actuales):\n" + _catalogo_nombres(est) + "\n\n"
+        "Responde SOLO con un objeto JSON, sin texto ni ``` alrededor: "
+        "{\"id_del_apunte\": {\"bloque\": \"" + ejemplo + "\", \"grupo\": \"Cloud\", "
+        "\"tema\": \"Servicios orquestados\", \"descripcion\": \"IaaS, PaaS, SaaS, CaaS\"}}. "
+        "En \"bloque\" copia el nombre EXACTO del bloque tal como aparece arriba. Incluye TODOS los apuntes.\n\n"
+        "APUNTES ([id] título :: comienzo del contenido):\n" + "\n".join(apuntes)
+    )
+
+
+LOTE_TEMARIO_NUEVO = 8  # lotes pequeños: la IA responde completo y no se corta
+
+
+def _parsear_json_tolerante(texto: str) -> dict:
+    """Como _parsear_json_objeto, pero si la respuesta llega cortada rescata los apuntes que sí vienen completos."""
+    datos = _parsear_json_objeto(texto)
+    if not datos:
+        for m in re.finditer(r'"?\[?(\d+)\]?"?\s*:\s*(\{[^{}]*\})', texto or ""):
+            try:
+                datos[m.group(1)] = json.loads(m.group(2))
+            except Exception:
+                pass
+    return {re.sub(r"\D", "", str(k)): v for k, v in datos.items()}
+
+
+def _resolver_bloque(valor, bloques: list):
+    """Acepta el nombre del bloque, «BLOQUE 4» o un número. Devuelve el nombre exacto o None."""
+    v = str(valor or "").strip()
+    if not v:
+        return None
+    cv = _clave(v)
+    for b in bloques:
+        cb = _clave(b)
+        if cb == cv or (len(cv) > 12 and (cv in cb or cb in cv)):
+            return b
+    m = re.search(r"\d+", v)
+    if m:
+        n = int(m.group())
+        for b in bloques:  # primero por el número que lleva el propio nombre («BLOQUE 4 ...»)
+            if re.match(r"\s*bloque\s*0*%d\b" % n, b, re.IGNORECASE):
+                return b
+        if 1 <= n <= len(bloques):
+            return bloques[n - 1]
+    return None
+
+
+def _apuntes_sin_clasificar():
+    est = _estructura_temario()
+    with db(DB_APUNTES) as conn:
+        filas = conn.execute(
+            """SELECT b.id, b.titulo_etiquetas, b.contenido_bloque, COALESCE(o.bloque, '')
+               FROM bloques b JOIN organizacion o ON o.apunte_id = b.id ORDER BY b.id"""
+        ).fetchall()
+    return [(i, t, c) for i, t, c, bl in filas if bl not in est]
+
+
+def completar_temario_con_sin_clasificar(progreso):
+    """La IA crea Grupo + Tema en el temario (Temario.db) para los apuntes sin clasificar y los coloca ahí.
+    Repite hasta 3 rondas con los que se queden sin respuesta. Devuelve (apuntes colocados, errores)."""
+    _crear_tabla_organizacion()
+    if not _estructura_temario():
+        return 0, []
+    colocados, errores, motivos = 0, [], {}
+    for ronda in range(3):
+        pendientes = _apuntes_sin_clasificar()
+        if not pendientes:
+            break
+        avance = 0
+        for k in range(0, len(pendientes), LOTE_TEMARIO_NUEVO):
+            lote = pendientes[k:k + LOTE_TEMARIO_NUEVO]
+            progreso.progress(
+                k / max(len(pendientes), 1),
+                text=f"Creando temario para apuntes sin clasificar (ronda {ronda + 1}) {k + 1}–{k + len(lote)} de {len(pendientes)}…",
+            )
+            est = _estructura_temario()  # incluye los grupos creados en lotes anteriores
+            texto, error = llamar_ia_con_reintentos(_prompt_temario_nuevo(est, lote), max_tokens=4000, max_reintentos=2)
+            if error or not texto:
+                errores.append(error or "La IA no devolvió nada.")
+                continue
+            datos = _parsear_json_tolerante(texto)
+            bloques = list(est)
+            asignaciones = []
+            for bid, etq, _ in lote:
+                d = datos.get(str(bid))
+                if not isinstance(d, dict):
+                    motivos[bid] = "la IA no ha respondido para él"
+                    continue
+                bloque = _resolver_bloque(d.get("bloque", ""), bloques)
+                if not bloque:
+                    motivos[bid] = f"bloque no válido ({str(d.get('bloque', ''))[:40]})"
+                    continue
+                grupo = _anadir_tema_temario(bloque, d.get("grupo", ""), d.get("tema") or etq, d.get("descripcion", ""))
+                asignaciones.append((bloque, grupo, bid))
+            if asignaciones:
+                with db(DB_APUNTES) as conn:
+                    conn.executemany("UPDATE organizacion SET bloque=?, grupo=? WHERE apunte_id=?", asignaciones)
+            avance += len(asignaciones)
+        colocados += avance
+        if avance == 0:
+            break
+    if colocados:
+        sincronizar_temario_con_estudio()
+    restantes = _apuntes_sin_clasificar()
+    if restantes:
+        detalle = "; ".join(f"«{(t or '').strip()[:40]}»: {motivos.get(i, 'sin respuesta')}" for i, t, _ in restantes[:6])
+        errores.append(f"La IA no ha podido colocar {len(restantes)} apunte(s) sin clasificar ({detalle}).")
+    progreso.progress(1.0, text="Listo")
+    return colocados, list(dict.fromkeys(errores))
+
+
+@st.fragment
+def zona_organizador():
+    st.header("🗂️ Organizador de apuntes")
+    st.caption(
+        "La IA reparte todos tus apuntes por Bloque y Grupo del temario. Cuando añadas apuntes nuevos, "
+        "pulsa «Reorganizar» y se vuelve a generar todo."
+    )
+    _crear_tabla_organizacion()
+    est = _estructura_temario()
+    if not est:
+        st.info("El temario está vacío. Carga tu temario en la pestaña «📋 Temario TAI» para poder organizar.")
+        return
+
+    st.download_button(
+        "⬇️ Descargar temario_tai.txt", data=texto_temario_txt().encode("utf-8"), file_name="temario_tai.txt",
+        mime="text/plain", key="dl_temario_txt_org",
+        help="El temario actual (con los grupos y temas que haya creado la IA) para seguir editándolo a mano.",
+    )
+    if st.button("🔄 Reorganizar", type="primary", key="btn_reorganizar"):
+        barra = st.progress(0.0, text="Empezando…")
+        n, errores = reorganizar_apuntes(barra)
+        n_nuevos, errores2 = completar_temario_con_sin_clasificar(barra)
+        barra.empty()
+        st.session_state["org_resumen"] = (n, errores + errores2, n_nuevos)
+        rerun_local()
+
+    resumen = st.session_state.get("org_resumen")
+    if resumen:
+        n, errores, n_nuevos = (tuple(resumen) + (0,))[:3]
+        st.success(f"{n} apunte(s) organizado(s)."
+                   + (f" {n_nuevos} sin clasificar se han añadido al temario con grupo y tema nuevos." if n_nuevos else ""))
+        for e in errores:
+            st.warning(f"{e} Esos apuntes conservan su clasificación anterior; vuelve a pulsar «Reorganizar».")
+
+    with db(DB_APUNTES) as conn:
+        apuntes = {bid: (etq or "", cont or "") for bid, etq, cont in conn.execute(
+            "SELECT id, titulo_etiquetas, contenido_bloque FROM bloques ORDER BY lower(titulo_etiquetas)").fetchall()}
+        org = {aid: (b or "", g or "") for aid, b, g in conn.execute(
+            "SELECT apunte_id, bloque, grupo FROM organizacion").fetchall()}
+    if not apuntes:
+        st.info("Aún no hay apuntes.")
+        return
+
+    arbol = {b: {"": []} for b in est}
+    sin_clasificar, pendientes = [], []
+    for bid in apuntes:
+        if bid not in org:
+            pendientes.append(bid)
+            continue
+        b, g = org[bid]
+        if b not in arbol:
+            sin_clasificar.append(bid)
+            continue
+        arbol[b].setdefault(g if g in est[b] else "", []).append(bid)
+
+    def pintar(ids, prefijo):
+        for bid in ids:
+            etq, cont = apuntes[bid]
+            mostrar_bloque(bid, etq, cont, prefijo, nivel="**")
+
+    for b, grupos in est.items():
+        total = sum(len(v) for v in arbol[b].values())
+        with st.expander(f"📂 {b} ({total})", expanded=False):
+            if total == 0:
+                st.caption("Sin apuntes todavía.")
+            directos = arbol[b].get("", [])
+            if directos:
+                if grupos:
+                    st.markdown("**📄 Sin grupo concreto**")
+                pintar(directos, f"org_{abs(hash(b)) % 10**6}_d")
+            for g in grupos:
+                ids = arbol[b].get(g, [])
+                if ids:
+                    st.markdown(f"**📁 {_md(g)}** ({len(ids)})")
+                    pintar(ids, f"org_{abs(hash(b)) % 10**6}_{abs(hash(g)) % 10**6}")
+    if sin_clasificar:
+        with st.expander(f"❓ Sin clasificar ({len(sin_clasificar)})", expanded=False):
+            if st.button("➕ Añadir al temario con IA", key="btn_sc_temario",
+                         help="La IA crea el grupo y el tema que falten en el temario y coloca estos apuntes ahí."):
+                barra = st.progress(0.0, text="Empezando…")
+                n_nuevos, errores2 = completar_temario_con_sin_clasificar(barra)
+                barra.empty()
+                st.session_state["org_resumen"] = (0, errores2, n_nuevos)
+                rerun_local()
+            pintar(sin_clasificar, "org_sc")
+    if pendientes:
+        with st.expander(f"🕒 Pendientes de organizar ({len(pendientes)})", expanded=False):
+            st.caption("Apuntes nuevos desde la última vez. Pulsa «Reorganizar» para colocarlos.")
+            pintar(pendientes, "org_pe")
+
+
+with tab_organizador:
+    zona_organizador()
+
+
+# ==========================================
+# PESTAÑA HRVS: test generado SOLO con el PDF «Temario habitual TAI» (BD aparte: HRVS.db)
+#   - Funciona como «Estudia con la IA», pero separada del Temario TAI y de CursoIA.db.
+#   - La IA recibe únicamente las páginas del PDF de cada tema y debe citar el fragmento literal que justifica
+#     cada respuesta; las preguntas cuya cita no aparece en el PDF se descartan (nada sale de internet).
+# ==========================================
+DB_HRVS = _ruta("HRVS.db")
+PREF_JOBS_HRVS = ("job_hrvs_",)
+HRVS_CTX_MAX = 16000  # caracteres del PDF que se mandan a la IA en cada petición (si el tema es más largo, páginas al azar)
+
+# (tema, páginas del PDF donde está). Las páginas se pueden editar en la propia pestaña.
+HRVS_TEMAS = [
+    ("Constitución española", "5-14"),
+    ("Agenda 2030 (Principios de sostenibilidad)", "14"),
+    ("ENS y ENI", "17-21"),
+    ("39/2015 Procedimiento administrativo común", "14-15"),
+    ("3/2007 Igualdad efectiva entre mujeres y hombres", "24-27"),
+    ("39/2006 Igualdad de personas en situación de dependencia", "27-28"),
+    ("19/2013 Transparencia y buen gobierno", "22-24"),
+    ("3/2018 Protección de datos", "21-22"),
+    ("UE 2016/679 Tratamiento de datos personales", "29-36"),
+    ("Soluciones de ciberseguridad del CCN", "45-46"),
+    ("Renovaciones de DNI o vigencia de certificados", "29, 125-126"),
+    ("Servicios comunes de la administración", "37-39"),
+    ("Sentencias SQL", "83-85"),
+    ("Cardinalidades según dibujo del supuesto", "40-42"),
+    ("Modelo Entidad/relación-extendido", "40-43"),
+    ("Formas normales, normalización, desnormalización u optimización", "38-40, 43"),
+    ("MÉTRICA V3", "40, 44, 69-70"),
+    ("Protocolos de red y sus puertos", "76-78"),
+    ("Estándares IEEE", "63-67"),
+    ("Arquitectura de servicios web REST o SOAP", "48-49"),
+    ("Patrones de diseño GoF (grupo o definición)", "71-72"),
+    ("Kubernetes (preguntas sobre ello)", "49-50"),
+    ("Puertos y sus velocidades o pines", "79-80"),
+    ("Árboles binarios", "70"),
+    ("Preguntas sobre .NET", "75-76, 130-133"),
+    ("Lenguajes de programación (Java, C++, C#, javascript, python) y sus librerías y frameworks", "71, 80-82, 126-136"),
+    ("Diagramas UML", "51"),
+    ("Lenguajes de marcado (HTML, CSS) o lenguajes JSON o XML", "87-98"),
+    ("Suites de programas (control de versiones, virtualización, contenedores, escritorio remoto)", "57, 80-81"),
+    ("Acrónimos (Organizaciones, conceptos de desarrollo)", "122-124"),
+    ("Reglas de informática (Codd, Jakob Nielsen…)", "58-59"),
+    ("Comandos de gestión linux, windows, docker, git, .net o cisco", "73-76, 109-118"),
+    ("Directorios linux y windows", "67-68, 108-109"),
+    ("CPDs (Tiers, recomendaciones TIA)", "46-48"),
+    ("Estándares de redes u otros métodos de comunicación (PoE, Wifi, Bluetooth, Zigbee)", "64-67"),
+    ("Algoritmos (encriptación, ordenación de procesos…)", "118-120"),
+    ("MDM (Mobile Device Management), (COPE, COBO, BYOD, CYOD)", "69"),
+    ("Tipos de cableado y conectores ethernet y fibra", "120-122"),
+    ("Tipos de ataques/vulnerabilidades en informática", "52-57"),
+    ("Tipos de RAID (nombre del uso, nº máximo de discos, almacenamiento total)", "60"),
+    ("WCAG y similares", "106-107"),
+    ("Códigos de error HTTP", "62-63"),
+    ("Versiones de sistemas operativos/software", "125"),
+]
+
+
+def _hrvs_init():
+    with db(DB_HRVS) as conn:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS temas (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   nombre TEXT UNIQUE,
+                   paginas TEXT DEFAULT '',
+                   estado TEXT DEFAULT 'Mejorar',
+                   aciertos INTEGER DEFAULT 0,
+                   examen_json TEXT DEFAULT '',
+                   orden INTEGER DEFAULT 0
+               )"""
+        )
+        conn.execute("CREATE TABLE IF NOT EXISTS fuente (pagina INTEGER PRIMARY KEY, texto TEXT)")
+        conn.execute("CREATE TABLE IF NOT EXISTS meta (clave TEXT PRIMARY KEY, valor TEXT)")
+        for orden, (nombre, paginas) in enumerate(HRVS_TEMAS, 1):
+            conn.execute(
+                "INSERT OR IGNORE INTO temas (nombre, paginas, orden) VALUES (?, ?, ?)", (nombre, paginas, orden)
+            )
+
+
+def _hrvs_limpiar_pdf(t: str) -> str:
+    t = (t or "").replace("\u200b", "").replace("\u00a0", " ")
+    lineas = [l.rstrip() for l in t.split("\n")]
+    largos = sorted(len(l.strip()) for l in lineas if l.strip())
+    if largos and largos[len(largos) // 2] < 14:  # extracción sin «layout»: una palabra por línea -> se rehace
+        t = re.sub(r"\s*\n\s*", " ", t)
+        lineas = [l.strip() for l in re.sub(r"\s+-\s+", "\n- ", t).split("\n")]
+    salida = []
+    for l in lineas:
+        sangria = min((len(l) - len(l.lstrip())) // 4 * 2, 8)  # la sangría del PDF se conserva reducida
+        salida.append(" " * sangria + l.strip() if l.strip() else "")
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(salida)).strip()
+
+
+def hrvs_extraer_paginas(datos_pdf: bytes) -> list:
+    lector = pypdf.PdfReader(io.BytesIO(datos_pdf))
+    paginas = []
+    for pagina in lector.pages:
+        try:
+            texto = pagina.extract_text(extraction_mode="layout")
+        except Exception:  # pypdf antiguo sin modo layout
+            texto = pagina.extract_text()
+        paginas.append(_hrvs_limpiar_pdf(texto or ""))
+    return paginas
+
+
+def hrvs_guardar_fuente(nombre_pdf: str, paginas: list):
+    with db(DB_HRVS) as conn:
+        conn.execute("DELETE FROM fuente")
+        conn.executemany("INSERT INTO fuente (pagina, texto) VALUES (?, ?)", list(enumerate(paginas, 1)))
+        conn.execute("INSERT OR REPLACE INTO meta (clave, valor) VALUES ('pdf', ?)", (nombre_pdf,))
+
+
+def _hrvs_estado_fuente():
+    with db(DB_HRVS) as conn:
+        n = conn.execute("SELECT COUNT(*) FROM fuente WHERE length(texto) > 0").fetchone()[0]
+        fila = conn.execute("SELECT valor FROM meta WHERE clave='pdf'").fetchone()
+    return n, (fila[0] if fila else "")
+
+
+def _hrvs_paginas(spec: str) -> list:
+    paginas = set()
+    for a, b in re.findall(r"(\d+)\s*(?:[-–]\s*(\d+))?", spec or ""):
+        a = int(a)
+        b = int(b) if b else a
+        if a <= b <= a + 300:
+            paginas.update(range(a, b + 1))
+    return sorted(paginas)
+
+
+def _hrvs_ctx(tema_id, max_chars=HRVS_CTX_MAX):
+    """Texto del PDF para el tema (con marcas [Pág. N]) y {página: texto}. Si no cabe todo, páginas al azar."""
+    with db(DB_HRVS) as conn:
+        fila = conn.execute("SELECT paginas FROM temas WHERE id=?", (tema_id,)).fetchone()
+        pags = _hrvs_paginas(fila[0] if fila else "")
+        textos = {}
+        if pags:
+            marcas = ",".join("?" * len(pags))
+            textos = {p: t for p, t in conn.execute(
+                f"SELECT pagina, texto FROM fuente WHERE pagina IN ({marcas})", pags).fetchall() if t and t.strip()}
+    orden = list(textos)
+    random.shuffle(orden)
+    usadas, total = [], 0
+    for p in orden:
+        largo = len(textos[p])
+        if usadas and total + largo > max_chars:
+            continue
+        usadas.append(p)
+        total += largo
+    usadas.sort()
+    elegidos = {p: textos[p] for p in usadas}
+    ctx = "\n\n".join(f"[Pág. {p}]\n{t}" for p, t in elegidos.items())
+    return ctx, elegidos
+
+
+def _hrvs_norm(t: str) -> str:
+    t = unicodedata.normalize("NFD", (t or "").lower())
+    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
+    return re.sub(r"[^a-z0-9]+", " ", t).strip()
+
+
+def _hrvs_localizar_cita(cita: str, textos: dict):
+    """Página del PDF donde aparece la cita (literal o casi literal). None si no está: pregunta inventada."""
+    c = _hrvs_norm(cita)
+    if len(c.split()) < 4:
+        return None
+    mejor = None
+    for pag, texto in textos.items():
+        t = _hrvs_norm(texto)
+        if c in t:
+            return pag
+        sm = difflib.SequenceMatcher(None, t, c, autojunk=False)
+        bloque = sm.find_longest_match(0, len(t), 0, len(c))
+        if bloque.size >= 0.85 * len(c) and (mejor is None or bloque.size > mejor[0]):
+            mejor = (bloque.size, pag)
+    return mejor[1] if mejor else None
+
+
+def _hrvs_prompt(tema: str, ctx: str, n: int, evitar: str) -> str:
+    extra = f"\nNo repitas ni te parezcas a estas preguntas ya hechas:\n{evitar}\n" if evitar else ""
+    return (
+        "Eres profesor de oposiciones TAI (C1). Redacta "
+        f"{n} preguntas tipo test sobre el tema «{tema}» usando EXCLUSIVAMENTE el TEXTO FUENTE de abajo.\n"
+        "PROHIBIDO usar internet, conocimientos propios o cualquier dato que no esté escrito en el texto fuente. "
+        "Si un dato no aparece en el texto, no lo uses.\n\n"
+        "ESTILO (obligatorio):\n"
+        "- Pregunta DIRECTA y corta sobre un dato concreto del texto: qué es, para qué sirve, qué número/puerto/valor "
+        "corresponde, diferencia entre dos cosas, qué comando hace algo, a qué grupo pertenece.\n"
+        "- Cada pregunta trata un dato distinto. No preguntes por razones, historia ni opiniones.\n"
+        "- 4 opciones (A, B, C, D) breves, de longitud parecida y plausibles; solo una es correcta según el texto.\n"
+        "- Para cada pregunta incluye \"cita\": un fragmento LITERAL copiado del texto fuente (8 a 30 palabras) que "
+        "demuestre la respuesta correcta.\n"
+        f"{extra}\n"
+        "Responde ÚNICAMENTE con un array JSON, sin texto alrededor ni ```: "
+        "[{\"enunciado\": \"...\", \"A\": \"...\", \"B\": \"...\", \"C\": \"...\", \"D\": \"...\", "
+        "\"correcta\": \"B\", \"cita\": \"...\"}]\n\n"
+        "TEXTO FUENTE (páginas de un PDF):\n" + ctx
+    )
+
+
+def _hrvs_parsear_preguntas(txt: str) -> list:
+    t = (txt or "").strip()
+    objetos = []
+    m = re.search(r"\[.*\]", t, flags=re.S)
+    if m:
+        try:
+            objetos = [d for d in json.loads(m.group(0)) if isinstance(d, dict)]
+        except Exception:
+            objetos = []
+    if not objetos:  # respuesta cortada o con basura: rescata los objetos completos
+        for mo in re.finditer(r"\{[^{}]*\}", t, flags=re.S):
+            try:
+                d = json.loads(mo.group(0))
+                if isinstance(d, dict):
+                    objetos.append(d)
+            except Exception:
+                pass
+    salida = []
+    for d in objetos:
+        enun = str(d.get("enunciado", "")).strip()
+        ops = [str(d.get(l, "")).strip() for l in "ABCD"]
+        corr = str(d.get("correcta", "")).strip().upper()[:1]
+        cita = str(d.get("cita", "")).strip()
+        if len(enun) < 10 or not all(ops) or corr not in ("A", "B", "C", "D") or not cita:
+            continue
+        salida.append({
+            "enunciado": enun,
+            "opciones": "\n".join(f"{l}) {o}" for l, o in zip("ABCD", ops)),
+            "correcta": corr,
+            "cita": cita,
+        })
+    return salida
+
+
+def _hrvs_verificar(preguntas, ctx: str, client=None):
+    """Segunda opinión SOLO con el texto del PDF. Devuelve [(índice, letra)] de las dudosas."""
+    if not preguntas:
+        return []
+    bloques = "\n\n".join(f"[{i + 1}]\n{p['enunciado']}\n{p['opciones']}" for i, p in enumerate(preguntas))
+    prompt = (
+        "Resuelve cada pregunta tipo test usando EXCLUSIVAMENTE el TEXTO FUENTE (nada de internet ni conocimiento propio).\n"
+        "Responde ÚNICAMENTE con una línea por pregunta con este formato: 1:C. Si el texto no permite responder, si hay "
+        "más de una opción correcta o ninguna, pon X en lugar de la letra.\n\n"
+        "TEXTO FUENTE:\n" + ctx + "\n\nPREGUNTAS:\n" + bloques
+    )
+    txt, err = llamar_ia_con_reintentos(prompt, max_tokens=40 + 10 * len(preguntas), client=client)
+    if err or not txt:
+        return []
+    resp = dict(re.findall(r"(\d+)\s*[:\-\.\)]\s*([A-Da-dXx])\b", txt))
+    dudosas = []
+    for i, p in enumerate(preguntas):
+        letra = resp.get(str(i + 1), "").upper()
+        if letra and letra != p["correcta"]:
+            dudosas.append((i, letra))
+    return dudosas
+
+
+def hrvs_cargar_examen(tema_id):
+    with db(DB_HRVS) as conn:
+        fila = conn.execute("SELECT examen_json FROM temas WHERE id=?", (tema_id,)).fetchone()
+    if fila and fila[0]:
+        try:
+            return json.loads(fila[0])
+        except Exception:
+            return None
+    return None
+
+
+def hrvs_guardar_examen(tema_id, examen):
+    txt = json.dumps(examen, ensure_ascii=False) if examen else ""
+    with db(DB_HRVS) as conn:
+        conn.execute("UPDATE temas SET examen_json=? WHERE id=?", (txt, tema_id))
+
+
+def trabajo_examen_hrvs(job, tema_id, client):
+    preguntas = []
+    f_cita = f_rep = f_dud = 0
+    job.total = NUM_PREGUNTAS_EXAMEN
+    try:
+        with db(DB_HRVS) as conn:
+            fila = conn.execute("SELECT nombre FROM temas WHERE id=?", (tema_id,)).fetchone()
+        nombre = fila[0] if fila else ""
+        for ronda in range(4):
+            faltan = NUM_PREGUNTAS_EXAMEN - len(preguntas)
+            if faltan <= 0:
+                break
+            ctx, textos = _hrvs_ctx(tema_id)
+            if not textos:
+                job.error = ("No hay texto del PDF para este tema. Sube el PDF en «📄 Fuente» y revisa las páginas "
+                             "del tema.")
+                break
+            evitar = "\n".join(f"- {p['enunciado']}" for p in preguntas)
+            txt, err = llamar_ia_con_reintentos(
+                _hrvs_prompt(nombre, ctx, faltan + 2, evitar), max_tokens=4500, max_reintentos=2, client=client
+            )
+            if err:
+                job.error = err
+                break
+            nuevas = []
+            for q in _hrvs_parsear_preguntas(txt):
+                if _muy_parecida(q["enunciado"], [p["enunciado"] for p in preguntas + nuevas]):
+                    f_rep += 1
+                    continue
+                pag = _hrvs_localizar_cita(q["cita"], textos)
+                if pag is None:
+                    f_cita += 1
+                    _log_debug(f"HRVS cita no encontrada en el PDF ({nombre})", f"{q['enunciado']}\n«{q['cita']}»")
+                    continue
+                q["pagina"] = pag
+                nuevas.append(q)
+            dudosas = {i for i, _ in _hrvs_verificar(nuevas, ctx, client)}
+            f_dud += len(dudosas)
+            preguntas += [q for i, q in enumerate(nuevas) if i not in dudosas]
+            preguntas = preguntas[:NUM_PREGUNTAS_EXAMEN]
+            job.progreso = len(preguntas)
+        if not job.error:
+            if len(preguntas) < NUM_PREGUNTAS_EXAMEN:
+                job.error = (
+                    f"Solo se pudieron generar {len(preguntas)} de {NUM_PREGUNTAS_EXAMEN} preguntas fiables "
+                    f"(sin cita en el PDF: {f_cita}, repetidas: {f_rep}, dudosas: {f_dud}). Vuelve a intentarlo "
+                    "o amplía las páginas del tema."
+                )
+            else:
+                hrvs_guardar_examen(tema_id, {
+                    "preguntas": preguntas, "respuestas": [None] * len(preguntas),
+                    "idx": 0, "terminado": False, "nota": None,
+                })
+    except Exception as e:
+        job.error = f"Error generando el examen: {e}"
+    finally:
+        job.done = True
+
+
+def hrvs_finalizar_examen(t_id, examen):
+    nota = sum(1 for p, r in zip(examen["preguntas"], examen["respuestas"]) if r == p["correcta"])
+    examen["terminado"] = True
+    examen["nota"] = nota
+    hrvs_guardar_examen(t_id, examen)
+    with db(DB_HRVS) as conn:
+        conn.execute(
+            "UPDATE temas SET estado=?, aciertos=? WHERE id=?",
+            ("Aprobado" if nota >= NOTA_APROBADO else "Mejorar", nota, t_id),
+        )
+
+
+def recoger_jobs_hrvs():
+    hecho = False
+    for k in list(st.session_state.keys()):
+        if isinstance(k, str) and k.startswith(PREF_JOBS_HRVS):
+            job = st.session_state.get(k)
+            if es_job(job) and job.done:
+                del st.session_state[k]
+                hecho = True
+                if job.error:
+                    st.session_state[f"err_hrvs_{job.tema_id}"] = job.error
+                else:
+                    st.toast("✅ Examen listo")
+    return hecho
+
+
+def _hrvs_reintentar(t_id, nombre):
+    with db(DB_HRVS) as conn:
+        conn.execute("UPDATE temas SET estado='Mejorar' WHERE id=?", (t_id,))
+    st.session_state["sel_tema_hrvs"] = nombre
+
+
+def zona_hrvs():
+    if recoger_jobs_hrvs():
+        st.rerun()
+    _hrvs_init()
+    st.header("📖 HRVS · Test del «Temario habitual TAI»")
+    st.caption("Las preguntas salen únicamente del PDF: cada una lleva la cita literal y la página de donde se sacó.")
+
+    n_pag, nombre_pdf = _hrvs_estado_fuente()
+    with st.expander(f"📄 Fuente (PDF): {nombre_pdf + ' · ' if nombre_pdf else ''}{n_pag} páginas con texto",
+                     expanded=n_pag == 0):
+        if n_pag == 0:
+            st.warning("Todavía no hay PDF. Súbelo para poder generar preguntas.")
+        pdf = st.file_uploader("Sube o actualiza el PDF del temario", type=["pdf"], key="up_pdf_hrvs")
+        if pdf is not None and st.button("📥 Guardar PDF como fuente", key="btn_pdf_hrvs"):
+            paginas = hrvs_extraer_paginas(pdf.getvalue())
+            hrvs_guardar_fuente(pdf.name, paginas)
+            st.success(f"{len(paginas)} páginas guardadas en HRVS.db.")
+            rerun_local()
+
+    with db(DB_HRVS) as conn:
+        temas = conn.execute("SELECT id, nombre, estado, aciertos, paginas FROM temas ORDER BY orden, id").fetchall()
+        pendientes = {
+            r[0] for r in conn.execute("SELECT id FROM temas WHERE examen_json LIKE '%\"terminado\": true%'").fetchall()
+        }
+    aprobados = [t for t in temas if t[2] == "Aprobado" and t[0] not in pendientes]
+    with st.expander(f"✅ Aprobados ({len(aprobados)})", expanded=False):
+        if not aprobados:
+            st.caption("Todavía no hay temas aprobados.")
+        for tid, nom, _e, acs, _p in aprobados:
+            c1, c2 = st.columns([5, 1.6])
+            with c1:
+                st.markdown(f"📄 {_md(nom)}" + (f" · nota {acs}/{NUM_PREGUNTAS_EXAMEN}" if acs else ""))
+            with c2:
+                st.button("🔁 Volver a intentar", key=f"retry_hrvs_{tid}", on_click=_hrvs_reintentar, args=(tid, nom))
+
+    mejorar = [t for t in temas if t[2] == "Mejorar" or t[0] in pendientes]
+    st.markdown("### 🔴 Temas para mejorar")
+    if not mejorar:
+        st.success("¡Enhorabuena! Todos los temas están aprobados.")
+        return
+    por_nombre = {t[1]: t for t in mejorar}
+    sel = st.selectbox("📄 Selecciona el Tema:", list(por_nombre), key="sel_tema_hrvs")
+    t_id, t_nombre, _e, t_aciertos, t_paginas = por_nombre[sel]
+
+    st.markdown("---")
+    st.subheader(f"🎯 Tema activo: **{t_nombre}**")
+    st.write(f"Última nota: **{t_aciertos}/{NUM_PREGUNTAS_EXAMEN}** · Para aprobar: **{NOTA_APROBADO}/{NUM_PREGUNTAS_EXAMEN}** o más · "
+             f"Páginas del PDF: **{t_paginas or '—'}**")
+    err = st.session_state.pop(f"err_hrvs_{t_id}", None)
+    if err:
+        st.error(err)
+
+    examen = hrvs_cargar_examen(t_id)
+    clave_job = f"job_hrvs_{t_id}"
+    job_x = job_activo(clave_job)
+    if job_x is not None:
+        total = job_x.total or NUM_PREGUNTAS_EXAMEN
+        st.progress(min(job_x.progreso / total, 1.0),
+                    text=f"⏳ Generando examen desde el PDF... {job_x.progreso}/{total} preguntas")
+    elif examen is None:
+        if st.button(f"📝 Hacer Examen ({NUM_PREGUNTAS_EXAMEN} preguntas)", key=f"btn_exam_hrvs_{t_id}"):
+            job = Job("exam", tema_id=t_id)
+            job.total = NUM_PREGUNTAS_EXAMEN
+            st.session_state[clave_job] = job
+            get_executor_tutor().submit(trabajo_examen_hrvs, job, t_id, get_client())
+            st.rerun()
+    elif not examen.get("terminado"):
+        preguntas, n, idx = examen["preguntas"], len(examen["preguntas"]), examen["idx"]
+        p = preguntas[idx]
+        st.progress(idx / n, text=f"Pregunta {idx + 1} de {n}")
+        st.markdown("\n\n".join(f"**{x.strip()}**" for x in re.split(r"\n\s*\n", p["enunciado"]) if x.strip()))
+        ops = [op.strip() for op in p["opciones"].split("\n") if op.strip()]
+        eleccion = st.radio("Selecciona tu respuesta:", ops, index=None, key=f"radio_hrvs_{t_id}_{idx}")
+        col_r, col_i, col_c, _ = st.columns([1.2, 1.4, 1.2, 2.2])
+        with col_r:
+            if st.button("🏁 Responder y terminar" if idx + 1 >= n else "➡️ Responder",
+                         key=f"btn_resp_hrvs_{t_id}_{idx}", use_container_width=True):
+                if eleccion is None:
+                    st.warning("Selecciona una opción primero.")
+                else:
+                    examen["respuestas"][idx] = eleccion[0].upper()
+                    if idx + 1 >= n:
+                        hrvs_finalizar_examen(t_id, examen)
+                    else:
+                        examen["idx"] = idx + 1
+                        hrvs_guardar_examen(t_id, examen)
+                    st.rerun()
+        with col_i:
+            key_fav = f"fav_hrvs_{t_id}_{idx}"
+            ya_fav = st.session_state.get(key_fav, False)
+            if st.button("✅ Añadida al Test" if ya_fav else "⭐ Pregunta interesante",
+                         key=f"btn_fav_hrvs_{t_id}_{idx}", use_container_width=True, disabled=ya_fav,
+                         help="Guarda esta pregunta en tu banco de Test Global"):
+                nueva = agregar_pregunta_interesante(p["enunciado"], p["opciones"], p["correcta"])
+                st.session_state[key_fav] = True
+                st.toast("⭐ Pregunta añadida al Test" if nueva else "Esa pregunta ya estaba en el Test")
+                rerun_local()
+        with col_c:
+            if st.button("❌ Abandonar examen", key=f"btn_aband_hrvs_{t_id}", use_container_width=True):
+                hrvs_guardar_examen(t_id, None)
+                st.rerun()
+    else:
+        n, nota = len(examen["preguntas"]), examen["nota"]
+        st.metric("Nota", f"{nota}/{n}")
+        if nota >= NOTA_APROBADO:
+            st.success(f"🎉 ¡Aprobado! Has sacado {nota}/{n}. ¡Tema superado!")
+        else:
+            st.error(f"❌ Has sacado {nota}/{n}. Necesitas {NOTA_APROBADO} o más; el tema se queda en Mejorar.")
+        st.markdown("### 📋 Corrección del examen")
+        for i, p in enumerate(examen["preguntas"]):
+            expl = f"📖 Del PDF (pág. {p.get('pagina', '?')}): «{p.get('cita', '')}»"
+            st.markdown(tarjeta_pregunta_html(i + 1, p, examen["respuestas"][i], expl, False), unsafe_allow_html=True)
+        if st.button("✔️ Cerrar resultado", key=f"btn_cerrar_hrvs_{t_id}"):
+            hrvs_guardar_examen(t_id, None)
+            st.rerun()
+
+    st.markdown("---")
+    with st.expander("📑 Páginas del PDF de este tema"):
+        nuevas = st.text_input("Páginas (por ejemplo: 5-13, 29, 45-46):", value=t_paginas or "", key=f"pag_hrvs_{t_id}")
+        if st.button("💾 Guardar páginas", key=f"btn_pag_hrvs_{t_id}"):
+            with db(DB_HRVS) as conn:
+                conn.execute("UPDATE temas SET paginas=? WHERE id=?", (nuevas.strip(), t_id))
+            st.success("Páginas guardadas.")
+            rerun_local()
+        if st.checkbox("👁️ Ver el texto del PDF que recibe la IA", key=f"ver_hrvs_{t_id}"):
+            ctx, _ = _hrvs_ctx(t_id, max_chars=6000)
+            st.text(ctx or "Sin texto: sube el PDF o revisa las páginas.")
+    with st.expander("➕ Añadir o eliminar un tema"):
+        with st.form("form_add_hrvs"):
+            nuevo_nombre = st.text_input("Nombre del tema nuevo:")
+            nuevas_pag = st.text_input("Páginas del PDF:")
+            if st.form_submit_button("📥 Añadir tema"):
+                if not nuevo_nombre.strip():
+                    st.error("El nombre es obligatorio.")
+                else:
+                    with db(DB_HRVS) as conn:
+                        orden = (conn.execute("SELECT COALESCE(MAX(orden), 0) FROM temas").fetchone()[0] or 0) + 1
+                        conn.execute("INSERT OR IGNORE INTO temas (nombre, paginas, orden) VALUES (?, ?, ?)",
+                                     (nuevo_nombre.strip(), nuevas_pag.strip(), orden))
+                    rerun_local()
+        if st.button("🗑️ Eliminar el tema activo", key=f"btn_del_hrvs_{t_id}"):
+            with db(DB_HRVS) as conn:
+                conn.execute("DELETE FROM temas WHERE id=?", (t_id,))
+            rerun_local()
+
+
+def render_hrvs():
+    st.fragment(run_every=1 if hay_jobs(PREF_JOBS_HRVS) else None)(zona_hrvs)()
+
+
+with tab_hrvs:
+    render_hrvs()
