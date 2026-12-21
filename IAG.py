@@ -1,8 +1,9 @@
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from pathlib import Path
 import difflib
 import html
+import inspect
 import io
 import json
 import os
@@ -289,10 +290,13 @@ limpiar_pies_bd()
 # ==========================================
 # CACHÉS Y BÚSQUEDA
 # ==========================================
+_RE_MARCAS = re.compile(r"[\u0300-\u036f]")  # marcas de acento combinadas (lo que deja NFD tras separar las tildes)
+
+
 def _sin_acentos(txt: str) -> str:
-    """Minúsculas y sin tildes: 'Transporte', 'TRANSPORTE' y 'tránsporte' se buscan igual."""
-    txt = unicodedata.normalize("NFD", (txt or "").lower())
-    return "".join(c for c in txt if unicodedata.category(c) != "Mn")
+    """Minúsculas y sin tildes: 'Transporte', 'TRANSPORTE' y 'tránsporte' se buscan igual.
+    Con una expresión regular en vez de un bucle por carácter: ~15 veces más rápido en apuntes largos."""
+    return _RE_MARCAS.sub("", unicodedata.normalize("NFD", (txt or "").lower()))
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -312,18 +316,29 @@ def cargar_apuntes():
     return resultado
 
 
-def buscar_apuntes(busq1: str, busq2: str):
-    b1 = _sin_acentos(busq1).strip()
-    palabras2 = _sin_acentos(busq2).split()
-    salida = []
-    for bid, etq, cont, t_low, palabras, c_low in cargar_apuntes():
-        # campo 1: título exacto, palabra del título, o palabra que empieza así
-        pasa1 = (not b1) or b1 == t_low or b1 in palabras or any(p.startswith(b1) for p in palabras)
-        # campo 2: TODAS las palabras escritas deben estar en el contenido (en cualquier orden)
-        pasa2 = all(p in c_low for p in palabras2)
-        if pasa1 and pasa2:
-            salida.append((bid, etq, cont))
-    return salida
+def buscar_apuntes_grupos(busq: str):
+    """Devuelve (exactos, en_titulo, en_descripcion), sin repetidos entre grupos:
+    1) título igual a lo escrito, 2) título que lo contiene como cadena (Route -> Router/Enrutamiento),
+    3) apuntes que lo mencionan en la descripción/contenido. Sin distinguir mayúsculas ni tildes."""
+    b = _sin_acentos(busq).strip()
+    if not b:
+        return [], [], []
+    palabras = b.split()
+    exactos, en_titulo, en_desc = [], [], []
+    for bid, etq, cont, t_low, _pal, c_low in cargar_apuntes():
+        t = t_low.strip()
+        if t == b:
+            exactos.append((bid, etq, cont))
+        elif b in t:
+            en_titulo.append((bid, etq, cont))
+        elif b in c_low or all(p in c_low for p in palabras):
+            en_desc.append((bid, etq, cont))
+    return exactos, en_titulo, en_desc
+
+
+def buscar_apuntes(busq: str):
+    ex, tit, desc = buscar_apuntes_grupos(busq)
+    return ex + tit + desc
 
 
 @st.cache_data(show_spinner=False)
@@ -352,11 +367,18 @@ def cargar_glosario_externo():
 
 
 @st.cache_resource(show_spinner=False)
+def _compilar_glosario(_terminos: frozenset, huella: int):
+    """`_terminos` (con guion bajo) no lo hashea Streamlit: la caché se decide solo con `huella`."""
+    alt = "|".join(re.escape(t) for t in sorted(_terminos, key=len, reverse=True))
+    return re.compile(rf"\b({alt})\b")
+
+
 def patron_glosario(terminos: frozenset):
+    # Antes Streamlit hasheaba todos los términos uno a uno en CADA rerun (~25 ms con 3.000 términos).
+    # hash(frozenset) lo calcula C de golpe.
     if not terminos:
         return None
-    alt = "|".join(re.escape(t) for t in sorted(terminos, key=len, reverse=True))
-    return re.compile(rf"\b({alt})\b")
+    return _compilar_glosario(terminos, hash(terminos))
 
 
 if "glosario_externo" not in st.session_state:
@@ -407,6 +429,7 @@ def get_client():
     cliente = OpenAI(base_url=GEMINI_BASE_URL, api_key=clave)
     try:
         cliente._limitador = get_limitador()
+        cliente._estado_modelos = _estado_modelos()  # se crea aquí (hilo principal) y viaja con el cliente
     except Exception:
         pass
     return cliente
@@ -458,15 +481,28 @@ def _estado_modelos():
     return {"lock": threading.Lock(), "hasta": {}}
 
 
-def _marcar_modelo(modelo: str, segundos: float):
-    est = _estado_modelos()
+def _estado_de(client):
+    """Estado de modelos que viaja con el cliente. Los hilos de IA NO pueden llamar a funciones `st.cache_*`
+    (de ahí el aviso «missing ScriptRunContext»), así que lo leen del propio cliente."""
+    est = getattr(client, "_estado_modelos", None)
+    if est is None:
+        est = {"lock": threading.Lock(), "hasta": {}}
+        try:
+            client._estado_modelos = est
+        except Exception:
+            pass
+    return est
+
+
+def _marcar_modelo(modelo: str, segundos: float, client=None):
+    est = _estado_de(client)
     with est["lock"]:
         est["hasta"][modelo] = time.monotonic() + segundos
 
 
-def _candidatos_modelo(preferido=None):
+def _candidatos_modelo(preferido=None, client=None):
     """Modelo principal + respaldos, sin los que están en pausa (saturados, sin cuota o inexistentes)."""
-    est = _estado_modelos()
+    est = _estado_de(client)
     todos = []
     for m in [preferido or MODELO_IA, MODELO_IA] + list(MODELOS_IA_RESPALDO):
         if m and m not in todos:
@@ -496,7 +532,7 @@ def _crear_completion(client, **kwargs):
     kwargs["max_tokens"] = max(int(kwargs.get("max_tokens", 64)), 64)  # el razonamiento también cuenta como tokens
     preferido = kwargs.pop("model", None)
     limitador = getattr(client, "_limitador", None)
-    candidatos = _candidatos_modelo(preferido)
+    candidatos = _candidatos_modelo(preferido, client)
     ultimo_error = None
     for pos, modelo in enumerate(candidatos):
         es_ultimo = pos == len(candidatos) - 1
@@ -516,10 +552,10 @@ def _crear_completion(client, **kwargs):
                     continue
                 if _es_429(e):
                     if _cuota_irrecuperable(e):
-                        _marcar_modelo(modelo, 3600)  # cuota diaria: no lo vuelve a intentar en una hora
+                        _marcar_modelo(modelo, 3600, client)  # cuota diaria: no lo vuelve a intentar en una hora
                         break
                     if not es_ultimo:
-                        _marcar_modelo(modelo, _segundos_reintento(e, 60))
+                        _marcar_modelo(modelo, _segundos_reintento(e, 60), client)
                         break  # hay otro modelo: cambia en vez de esperar
                     if intento < GEMINI_REINTENTOS_429:
                         time.sleep(_segundos_reintento(e, 8 * (intento + 1)))
@@ -531,10 +567,10 @@ def _crear_completion(client, **kwargs):
                         time.sleep(3)
                         intento += 1
                         continue
-                    _marcar_modelo(modelo, 60)  # saturado: prueba con el siguiente y vuelve a este en un minuto
+                    _marcar_modelo(modelo, 60, client)  # saturado: prueba con el siguiente y vuelve a este en un minuto
                     break
                 if _es_modelo_inexistente(e):
-                    _marcar_modelo(modelo, 86400)
+                    _marcar_modelo(modelo, 86400, client)
                     break
                 raise  # error de otro tipo (petición mal formada, clave, etc.): cambiar de modelo no ayuda
     raise ultimo_error
@@ -577,11 +613,12 @@ def job_activo(clave):
 
 def hay_jobs(prefijos) -> bool:
     """True si hay algún job en marcha cuyo nombre empiece por alguno de los prefijos."""
-    return any(
-        es_job(v) and not v.done
-        for k, v in list(st.session_state.items())
-        if isinstance(k, str) and k.startswith(prefijos)
-    )
+    for k in list(st.session_state.keys()):
+        if isinstance(k, str) and k.startswith(prefijos):
+            v = st.session_state.get(k)
+            if es_job(v) and not v.done:
+                return True
+    return False
 
 
 def llamar_ia_con_reintentos(prompt: str, max_tokens: int = 300, max_reintentos: int = 1, client=None,
@@ -915,6 +952,21 @@ def _muy_parecida(enun: str, previos) -> bool:
     return False
 
 
+PARALELO_EXAMEN = 4  # preguntas que se piden a la IA a la vez al generar un examen (el límite RPM sigue mandando)
+
+
+def _pregunta_de_subtema(tema_id, subtema, evitar, client):
+    extra = (
+        f"Esta pregunta debe tratar EXCLUSIVAMENTE sobre este aspecto concreto del tema: «{subtema}».\n"
+        "Basa la pregunta en hechos técnicos ampliamente conocidos y verificables; "
+        "si no estás seguro de un dato, no lo uses."
+    )
+    prompt = preparar_prompt_tutor(tema_id, evitar=evitar, extra_instr=extra)
+    crudos = []
+    parsed, err = generar_pregunta(prompt, client, intentos=2, log=crudos)
+    return subtema, parsed, err, crudos
+
+
 def trabajo_examen(job, tema_id, client):
     preguntas = []
     f_formato = 0
@@ -925,31 +977,35 @@ def trabajo_examen(job, tema_id, client):
         pendientes = list(_generar_subtemas(tema_id, NUM_PREGUNTAS_EXAMEN, client))
         desde = 0  # a partir de aquí las preguntas aún no están verificadas
         for ronda in range(3):
-            while len(preguntas) < NUM_PREGUNTAS_EXAMEN and pendientes:
-                subtema = pendientes.pop(0)
+            while len(preguntas) < NUM_PREGUNTAS_EXAMEN and pendientes and not job.error:
+                # Se piden las que faltan A LA VEZ (cada una de un subtema distinto), no una detrás de otra.
+                lote = [pendientes.pop(0) for _ in range(min(NUM_PREGUNTAS_EXAMEN - len(preguntas), len(pendientes)))]
                 evitar = "\n".join(f"- {p['enunciado']}" for p in preguntas)
-                extra = (
-                    f"Esta pregunta debe tratar EXCLUSIVAMENTE sobre este aspecto concreto del tema: «{subtema}».\n"
-                    "Basa la pregunta en hechos técnicos ampliamente conocidos y verificables; "
-                    "si no estás seguro de un dato, no lo uses."
-                )
-                prompt = preparar_prompt_tutor(tema_id, evitar=evitar, extra_instr=extra)
-                crudos = []
-                parsed, err = generar_pregunta(prompt, client, intentos=2, log=crudos)
-                if parsed is None:
-                    if err and err.startswith("Error de conexión"):
-                        job.error = err
-                        break
-                    f_formato += 1
-                    for c in crudos:
-                        _log_debug(f"FORMATO INCORRECTO ({subtema})", c)
-                    continue
-                enun, ops, corr = parsed
-                if _muy_parecida(enun, [p["enunciado"] for p in preguntas]):
-                    f_repetidas += 1
-                    _log_debug(f"REPETIDA ({subtema})", f"{enun}\n{ops}\nCORRECTA: {corr}")
-                    continue
-                preguntas.append({"enunciado": enun, "opciones": ops, "correcta": corr})
+                resultados = [None] * len(lote)
+                with ThreadPoolExecutor(max_workers=max(1, min(PARALELO_EXAMEN, len(lote)))) as pool:
+                    futuros = {pool.submit(_pregunta_de_subtema, tema_id, sub, evitar, client): i
+                               for i, sub in enumerate(lote)}
+                    for fut in as_completed(futuros):
+                        resultados[futuros[fut]] = fut.result()
+                        job.progreso = min(
+                            NUM_PREGUNTAS_EXAMEN,
+                            len(preguntas) + sum(1 for r in resultados if r and r[1] is not None),
+                        )
+                for subtema, parsed, err, crudos in resultados:
+                    if parsed is None:
+                        if err and err.startswith("Error de conexión"):
+                            job.error = err
+                            break
+                        f_formato += 1
+                        for c in crudos:
+                            _log_debug(f"FORMATO INCORRECTO ({subtema})", c)
+                        continue
+                    enun, ops, corr = parsed
+                    if _muy_parecida(enun, [p["enunciado"] for p in preguntas]):
+                        f_repetidas += 1
+                        _log_debug(f"REPETIDA ({subtema})", f"{enun}\n{ops}\nCORRECTA: {corr}")
+                        continue
+                    preguntas.append({"enunciado": enun, "opciones": ops, "correcta": corr})
                 job.progreso = len(preguntas)
 
             if job.error:
@@ -1900,6 +1956,82 @@ def _md_con_tablas(txt: str) -> str:
     return "\n".join(trozos)
 
 
+def _texto_para_copiar(etq: str, cont: str) -> str:
+    """Título + contenido en texto plano: sin ** de negrita, sin el `…` de la cursiva ni el ==…== del azul
+    (el código dentro de ``` se deja tal cual; los tabuladores se conservan para pegar tablas en Excel)."""
+    lineas, dentro = [], False
+    for l in (cont or "").replace("\r\n", "\n").split("\n"):
+        if l.strip().startswith("```"):
+            dentro = not dentro
+            lineas.append(l)
+            continue
+        if dentro:
+            lineas.append(l)
+            continue
+        celdas = []
+        for c in l.split("\t"):
+            c2 = c.strip()
+            if _RE_CURSIVA.match(c2):
+                c2 = c2[1:-1]
+            elif _RE_AZUL.match(c2):
+                c2 = c2[2:-2]
+            celdas.append(c2 if c2 != c.strip() else c)
+        lineas.append("\t".join(x.replace("**", "") for x in celdas))
+    return f"{(etq or '').strip().upper()}\n\n" + "\n".join(lineas).strip()
+
+
+def _html_iframe(codigo: str, height: int):
+    """Incrusta HTML propio. Usa st.iframe (Streamlit reciente); si no existe, cae a components.html."""
+    if hasattr(st, "iframe"):
+        st.iframe(codigo, height=height)
+    else:
+        components.html(codigo, height=height)
+
+
+def _boton_copiar(texto: str, clave: str):
+    """Botón con icono (alineado a la derecha) que copia `texto` al portapapeles."""
+    js_texto = json.dumps(texto).replace("</", "<\\/")
+    _html_iframe(
+        f"""
+<style>
+  html,body{{margin:0;padding:0;background:transparent;overflow:hidden}}
+  .w{{display:flex;justify-content:flex-end;align-items:center;height:36px}}
+  button{{width:32px;height:32px;border:1px solid rgba(128,128,128,.45);border-radius:8px;
+         background:transparent;cursor:pointer;display:flex;align-items:center;justify-content:center;
+         padding:0;color:#888;transition:background .15s,color .15s}}
+  button:hover{{background:rgba(128,128,128,.18);color:#555}}
+  button.ok{{color:#1a9d4b;border-color:#1a9d4b}}
+  svg{{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}}
+</style>
+<div class="w"><button id="b" title="Copiar este punto al portapapeles" aria-label="Copiar">
+  <svg id="i" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+</button></div>
+<script>
+const T = {js_texto};
+const b = document.getElementById('b'), i = document.getElementById('i');
+const COPIA = i.innerHTML;
+const CHECK = '<polyline points="20 6 9 17 4 12"/>';
+function viejo() {{
+  const ta = document.createElement('textarea');
+  ta.value = T; ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta); ta.select();
+  let ok = false; try {{ ok = document.execCommand('copy'); }} catch (e) {{}}
+  document.body.removeChild(ta); return ok;
+}}
+b.addEventListener('click', async () => {{
+  let ok = false;
+  try {{ await navigator.clipboard.writeText(T); ok = true; }} catch (e) {{ ok = viejo(); }}
+  if (ok) {{
+    b.classList.add('ok'); i.innerHTML = CHECK;
+    setTimeout(() => {{ b.classList.remove('ok'); i.innerHTML = COPIA; }}, 1500);
+  }}
+}});
+</script>
+""",
+        height=38,
+    )
+
+
 def _contenido_bloque(bid, etq, cont, prefijo):
     key_edit = f"edit_ap_{prefijo}_{bid}"
 
@@ -1924,7 +2056,14 @@ def _contenido_bloque(bid, etq, cont, prefijo):
             rerun_local()
         return
 
-    st.markdown(f"**📌 {(etq or '').upper()}**")
+    try:
+        c_tit, c_copiar = st.columns([14, 1], vertical_alignment="center")
+    except TypeError:  # Streamlit antiguo sin vertical_alignment
+        c_tit, c_copiar = st.columns([14, 1])
+    with c_tit:
+        st.markdown(f"**📌 {(etq or '').upper()}**")
+    with c_copiar:
+        _boton_copiar(_texto_para_copiar(etq, cont), f"{prefijo}_{bid}")
     cont = formatear_apunte(cont)
     if "```" in cont:
         # apunte con bloque de código (XML, SQL, etc.): se pinta como Markdown aunque lleve tabuladores
@@ -1951,8 +2090,7 @@ def _contenido_bloque(bid, etq, cont, prefijo):
 # ==========================================
 def _compacto(txt: str) -> str:
     """Minúsculas, sin tildes ni espacios/puntuación: tolera el ruido típico de los PDF ('al me nos')."""
-    t = unicodedata.normalize("NFD", txt or "")
-    t = "".join(ch for ch in t if unicodedata.category(ch) != "Mn")
+    t = _RE_MARCAS.sub("", unicodedata.normalize("NFD", txt or ""))
     return re.sub(r"[^a-z0-9]+", "", t.lower())
 
 
@@ -2408,7 +2546,34 @@ def formulario_nuevo_apunte(clave: str, titulo_inicial: str = ""):
         rerun_local()
 
 
-tab_hacer_test, tab_estudia, tab_apuntes, tab_agregar_test, tab_temario, tab_organizador, tab_hrvs = st.tabs([
+# --- Ejecución perezosa -------------------------------------------------------------------------------
+# Por defecto Streamlit ejecuta las 7 pestañas ENTERAS en cada rerun completo (también las que no ves) y
+# todos sus widgets se quedan en session_state: con cientos de temas y apuntes cada rerun tardaba varios
+# segundos y cada widget de cualquier pestaña se volvía más lento. Con `on_change="rerun"` solo se ejecuta la
+# pestaña abierta (si tu Streamlit no lo soporta, todo sigue funcionando como antes).
+def _acepta_on_change(funcion) -> bool:
+    try:
+        return "on_change" in inspect.signature(funcion).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+_TABS_PEREZOSAS = _acepta_on_change(st.tabs)
+_EXPANDER_PEREZOSO = _acepta_on_change(st.expander)
+
+# Los widgets de una pestaña que no se ejecuta pierden su valor; estos se «blindan» para que, al volver,
+# sigan la pestaña, el tema elegido, el texto del buscador, etc.
+_CLAVES_BLINDADAS = ("sel_bloque_tutor", "sel_grupo_tutor", "sel_tema_tutor", "sel_tema_hrvs", "ap_f1")
+_PREFIJOS_BLINDADOS = ("grp_test_", "inline_f1_", "input_")
+
+
+def _blindar_widgets():
+    for k in list(st.session_state.keys()):
+        if isinstance(k, str) and (k in _CLAVES_BLINDADAS or k.startswith(_PREFIJOS_BLINDADOS)):
+            st.session_state[k] = st.session_state[k]
+
+
+_NOMBRES_TABS = [
     "🎯 Hacer Test Global",
     "🧠 Estudia con la IA",
     "🔍 Apuntes y Tablas",
@@ -2416,7 +2581,26 @@ tab_hacer_test, tab_estudia, tab_apuntes, tab_agregar_test, tab_temario, tab_org
     "📋 Temario TAI",
     "🗂️ Organizador",
     "📖 HRVS",
-])
+]
+if _TABS_PEREZOSAS:
+    _blindar_widgets()
+    (tab_hacer_test, tab_estudia, tab_apuntes, tab_agregar_test, tab_temario, tab_organizador,
+     tab_hrvs) = st.tabs(_NOMBRES_TABS, on_change="rerun", key="tabs_principal")
+else:
+    (tab_hacer_test, tab_estudia, tab_apuntes, tab_agregar_test, tab_temario, tab_organizador,
+     tab_hrvs) = st.tabs(_NOMBRES_TABS)
+
+
+def _abierto(cont) -> bool:
+    """True si la pestaña/desplegable está abierto (o si no se puede saber: entonces se ejecuta siempre)."""
+    return getattr(cont, "open", None) is not False
+
+
+def _expander(etiqueta: str, clave: str, expanded: bool = False):
+    """st.expander que, si Streamlit lo permite, solo ejecuta su contenido cuando está abierto."""
+    if _EXPANDER_PEREZOSO:
+        return st.expander(etiqueta, expanded=expanded, key=clave, on_change="rerun")
+    return st.expander(etiqueta, expanded=expanded)
 
 
 # ==========================================
@@ -3067,8 +3251,6 @@ def zona_test():
                 with c_chip:
                     if st.button(f"🔍 {palabra.upper()}", key=f"glos_{p_id}_{i}", use_container_width=True):
                         st.session_state[f"inline_f1_{p_id}"] = palabra
-                        st.session_state[f"inline_f2_{p_id}"] = ""
-                        st.session_state[f"inline_union_{p_id}"] = palabra  # pide título (campo 1) + contenido (campo 2)
                         rerun_local()
                 with c_x:
                     with st.popover("✖", help=f"Quitar «{palabra.upper()}» del glosario", use_container_width=True):
@@ -3088,31 +3270,18 @@ def zona_test():
 
     if f"inline_f1_{p_id}" not in st.session_state:
         st.session_state[f"inline_f1_{p_id}"] = ""
-    if f"inline_f2_{p_id}" not in st.session_state:
-        st.session_state[f"inline_f2_{p_id}"] = ""
-
     st.markdown("---")
     st.markdown("🔍 **Buscador de Apuntes**")
     st.caption(AYUDA_NEGRITA)
-    c1, c2 = st.columns(2)
-    with c1:
-        st.text_input("Campo 1 (Título)", key=f"inline_f1_{p_id}")
-    with c2:
-        st.text_input("Campo 2 (Contenido)", key=f"inline_f2_{p_id}")
+    st.text_input("Buscar", key=f"inline_f1_{p_id}")
 
     busq1 = st.session_state[f"inline_f1_{p_id}"].strip().lower()
-    busq2 = st.session_state[f"inline_f2_{p_id}"].strip().lower()
 
-    if busq1 or busq2:
-        encontrados = buscar_apuntes(busq1, busq2)
-        # Al pinchar un término del glosario se muestran los apuntes cuyo TÍTULO coincide (campo 1)
-        # y, además, los que lo mencionan en el CONTENIDO (campo 2). Si luego tocas los campos, vuelve al modo normal.
-        if busq1 and not busq2 and busq1 == st.session_state.get(f"inline_union_{p_id}", ""):
-            ya = {r[0] for r in encontrados}
-            por_contenido = [r for r in buscar_apuntes("", busq1) if r[0] not in ya]
-            if por_contenido:
-                st.caption(f"{len(encontrados)} por título · {len(por_contenido)} por contenido")
-            encontrados = encontrados + por_contenido
+    if busq1:
+        ex, tit, desc = buscar_apuntes_grupos(busq1)
+        encontrados = ex + tit + desc
+        if encontrados:
+            st.caption(f"{len(ex)} título exacto · {len(tit)} en título · {len(desc)} en descripción")
         if not encontrados:
             st.warning("No se encontraron apuntes.")
         else:
@@ -3131,7 +3300,8 @@ def render_test():
 
 
 with tab_hacer_test:
-    render_test()
+    if _abierto(tab_hacer_test):
+        render_test()
 
 
 # ==========================================
@@ -3393,10 +3563,11 @@ def zona_estudio():
                     examen["respuestas"][idx] = eleccion[0].upper()
                     if idx + 1 >= n:
                         finalizar_examen(t_id, examen)
+                        st.rerun()  # puede lanzar la corrección en segundo plano: rerun completo para activar el sondeo
                     else:
                         examen["idx"] = idx + 1
                         guardar_examen(t_id, examen)
-                    st.rerun()
+                        rerun_local()  # pasar de pregunta no necesita volver a ejecutar toda la app
         with col_i:
             key_fav = f"fav_{t_id}_{idx}"
             ya_fav = st.session_state.get(key_fav, False)
@@ -3414,7 +3585,7 @@ def zona_estudio():
         with col_c:
             if st.button("❌ Abandonar examen", key=f"btn_aband_{t_id}", use_container_width=True):
                 guardar_examen(t_id, None)
-                st.rerun()
+                rerun_local()
 
     else:
         n = len(examen["preguntas"])
@@ -3444,7 +3615,7 @@ def zona_estudio():
         if st.button("✔️ Cerrar resultado", key=f"btn_cerrar_{t_id}", disabled=job_c is not None):
             guardar_examen(t_id, None)
             guardar_feedback_tema(t_id, "")
-            st.rerun()
+            rerun_local()
 
     st.markdown("---")
     with st.expander("➕ Gestionar Temario (Añadir o Modificar Bloques, Grupos y Temas)"):
@@ -3488,8 +3659,7 @@ def zona_estudio():
                                 )
                                 agregar_tema_a_txt(bloque_final, grupo_final, tema_limpio)
 
-                                st.success(f"¡Añadido correctamente: {tema_limpio}!")
-                                time.sleep(0.5)
+                                st.toast(f"✅ Añadido: {tema_limpio}")
                                 rerun_local()
                             except sqlite3.IntegrityError:
                                 st.warning("Ese tema ya existe en la base de datos.")
@@ -3529,15 +3699,13 @@ def zona_estudio():
                                 "UPDATE temas_estudio SET nombre_tema=?, bloque=?, grupo=? WHERE id=?",
                                 (nuevo_nombre_tema.strip(), nuevo_bloque_tema.strip(), nuevo_grupo_tema.strip(), tema_a_editar_id)
                             )
-                        st.success("¡Tema actualizado con éxito!")
-                        time.sleep(0.5)
+                        st.toast("✅ Tema actualizado")
                         rerun_local()
 
                     if btn_borrar and tema_a_editar_id:
                         with db(DB_CURSO_IA) as conn:
                             conn.execute("DELETE FROM temas_estudio WHERE id=?", (tema_a_editar_id,))
-                        st.success("¡Tema eliminado con éxito!")
-                        time.sleep(0.5)
+                        st.toast("✅ Tema eliminado")
                         rerun_local()
 
     st.markdown("---")
@@ -3546,8 +3714,8 @@ def zona_estudio():
         if st.button("💾 Guardar Prompt", key=f"save_prompt_{t_id}"):
             with db(DB_CURSO_IA) as conn:
                 conn.execute("UPDATE temas_estudio SET prompt_personalizado=? WHERE id=?", (nuevo_prompt, t_id))
-            st.success("¡Prompt actualizado correctamente!")
-            st.rerun()
+            st.toast("✅ Prompt actualizado")
+            rerun_local()
 
 
 def render_estudio():
@@ -3555,7 +3723,8 @@ def render_estudio():
 
 
 with tab_estudia:
-    render_estudio()
+    if _abierto(tab_estudia):
+        render_estudio()
 
 
 # ==========================================
@@ -3565,18 +3734,17 @@ with tab_estudia:
 def zona_apuntes():
     st.header("Buscador de Apuntes")
     st.caption(AYUDA_NEGRITA)
-    c1, c2 = st.columns(2)
-    with c1:
-        f1 = st.text_input("Campo 1 (Título)", key="ap_f1").strip().lower()
-    with c2:
-        f2 = st.text_input("Campo 2 (Contenido)", key="ap_f2").strip().lower()
+    f1 = st.text_input("Buscar", key="ap_f1").strip().lower()
 
-    encontrados = buscar_apuntes(f1, f2)
+    ex, tit, desc = buscar_apuntes_grupos(f1)
+    encontrados = ex + tit + desc
     st.write(f"**Resultados:** {len(encontrados)}")
+    if encontrados:
+        st.caption(f"{len(ex)} título exacto · {len(tit)} en título · {len(desc)} en descripción")
     if len(encontrados) > MAX_RESULTADOS_APUNTES:
         st.caption(f"Mostrando los primeros {MAX_RESULTADOS_APUNTES} resultados.")
 
-    with st.expander("➕ Añadir término nuevo", expanded=bool((f1 or f2) and not encontrados)):
+    with st.expander("➕ Añadir término nuevo", expanded=bool(f1 and not encontrados)):
         formulario_nuevo_apunte("apuntes", st.session_state.get("ap_f1", "").strip())
 
     for bid, etq, cont in encontrados[:MAX_RESULTADOS_APUNTES]:
@@ -3584,7 +3752,8 @@ def zona_apuntes():
 
 
 with tab_apuntes:
-    zona_apuntes()
+    if _abierto(tab_apuntes):
+        zona_apuntes()
 
 
 # ==========================================
@@ -3731,7 +3900,8 @@ def zona_subir_examenes():
 
 
 with tab_agregar_test:
-    zona_subir_examenes()
+    if _abierto(tab_agregar_test):
+        zona_subir_examenes()
 
 
 # ==========================================
@@ -4175,7 +4345,10 @@ def zona_temario():
         if not items:
             continue
         abierto = situacion in ("Erróneo", "Nuevo", "Actualizado")
-        with st.expander(f"{ICONOS_SITUACION[situacion]} {situacion} ({len(items)})", expanded=abierto):
+        exp = _expander(f"{ICONOS_SITUACION[situacion]} {situacion} ({len(items)})", f"exp_temario_{situacion}", abierto)
+        with exp:
+            if not _abierto(exp):
+                continue  # cerrado: no se crean los cientos de selectores y popovers de sus temas
             if situacion == "Nuevo":
                 if st.button("✅ Aceptar todo lo nuevo", key="btn_aceptar_nuevos",
                              help="Pasa todos los temas de «Nuevo» a «Sin cambio» (conservan su estado y puntuación)."):
@@ -4195,7 +4368,8 @@ def zona_temario():
 
 
 with tab_temario:
-    zona_temario()
+    if _abierto(tab_temario):
+        zona_temario()
 
 
 # ==========================================
@@ -4524,9 +4698,12 @@ def zona_organizador():
             etq, cont = apuntes[bid]
             mostrar_bloque(bid, etq, cont, prefijo, nivel="**")
 
-    for b, grupos in est.items():
+    for i_b, (b, grupos) in enumerate(est.items()):
         total = sum(len(v) for v in arbol[b].values())
-        with st.expander(f"📂 {b} ({total})", expanded=False):
+        exp = _expander(f"📂 {b} ({total})", f"exp_org_{i_b}")
+        with exp:
+            if not _abierto(exp):
+                continue  # cerrado: no se pintan sus apuntes (antes se pintaban TODOS en cada rerun)
             if total == 0:
                 st.caption("Sin apuntes todavía.")
             directos = arbol[b].get("", [])
@@ -4540,23 +4717,28 @@ def zona_organizador():
                     st.markdown(f"**📁 {_md(g)}** ({len(ids)})")
                     pintar(ids, f"org_{abs(hash(b)) % 10**6}_{abs(hash(g)) % 10**6}")
     if sin_clasificar:
-        with st.expander(f"❓ Sin clasificar ({len(sin_clasificar)})", expanded=False):
-            if st.button("➕ Añadir al temario con IA", key="btn_sc_temario",
+        exp_sc = _expander(f"❓ Sin clasificar ({len(sin_clasificar)})", "exp_org_sc")
+        with exp_sc:
+            if _abierto(exp_sc) and st.button("➕ Añadir al temario con IA", key="btn_sc_temario",
                          help="La IA crea el grupo y el tema que falten en el temario y coloca estos apuntes ahí."):
                 barra = st.progress(0.0, text="Empezando…")
                 n_nuevos, errores2 = completar_temario_con_sin_clasificar(barra)
                 barra.empty()
                 st.session_state["org_resumen"] = (0, errores2, n_nuevos)
                 rerun_local()
-            pintar(sin_clasificar, "org_sc")
+            if _abierto(exp_sc):
+                pintar(sin_clasificar, "org_sc")
     if pendientes:
-        with st.expander(f"🕒 Pendientes de organizar ({len(pendientes)})", expanded=False):
-            st.caption("Apuntes nuevos desde la última vez. Pulsa «Reorganizar» para colocarlos.")
-            pintar(pendientes, "org_pe")
+        exp_pe = _expander(f"🕒 Pendientes de organizar ({len(pendientes)})", "exp_org_pe")
+        with exp_pe:
+            if _abierto(exp_pe):
+                st.caption("Apuntes nuevos desde la última vez. Pulsa «Reorganizar» para colocarlos.")
+                pintar(pendientes, "org_pe")
 
 
 with tab_organizador:
-    zona_organizador()
+    if _abierto(tab_organizador):
+        zona_organizador()
 
 
 # ==========================================
@@ -4714,8 +4896,7 @@ def _hrvs_ctx(tema_id, max_chars=HRVS_CTX_MAX):
 
 
 def _hrvs_norm(t: str) -> str:
-    t = unicodedata.normalize("NFD", (t or "").lower())
-    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
+    t = _RE_MARCAS.sub("", unicodedata.normalize("NFD", (t or "").lower()))
     return re.sub(r"[^a-z0-9]+", " ", t).strip()
 
 
@@ -5010,7 +5191,7 @@ def zona_hrvs():
                     else:
                         examen["idx"] = idx + 1
                         hrvs_guardar_examen(t_id, examen)
-                    st.rerun()
+                    rerun_local()
         with col_i:
             key_fav = f"fav_hrvs_{t_id}_{idx}"
             ya_fav = st.session_state.get(key_fav, False)
@@ -5024,7 +5205,7 @@ def zona_hrvs():
         with col_c:
             if st.button("❌ Abandonar examen", key=f"btn_aband_hrvs_{t_id}", use_container_width=True):
                 hrvs_guardar_examen(t_id, None)
-                st.rerun()
+                rerun_local()
     else:
         n, nota = len(examen["preguntas"]), examen["nota"]
         st.metric("Nota", f"{nota}/{n}")
@@ -5038,7 +5219,7 @@ def zona_hrvs():
             st.markdown(tarjeta_pregunta_html(i + 1, p, examen["respuestas"][i], expl, False), unsafe_allow_html=True)
         if st.button("✔️ Cerrar resultado", key=f"btn_cerrar_hrvs_{t_id}"):
             hrvs_guardar_examen(t_id, None)
-            st.rerun()
+            rerun_local()
 
     st.markdown("---")
     with st.expander("📑 Páginas del PDF de este tema"):
@@ -5075,4 +5256,5 @@ def render_hrvs():
 
 
 with tab_hrvs:
-    render_hrvs()
+    if _abierto(tab_hrvs):
+        render_hrvs()
