@@ -2,7 +2,6 @@ Array
 Vector
 Puntero
 Clase
-Objeto
 Método
 Atributo de clase
 Constructor
@@ -520,3 +519,14 @@ cloud computing
 procesador
 puertos
 puerto
+html5
+router/enrutamiento
+sistemas de prevención de intrusos (ips)
+uml
+cpd tier
+permisos linux
+identificadores linux
+incidentes
+tsl
+backup
+raid
